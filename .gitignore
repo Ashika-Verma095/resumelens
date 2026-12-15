@@ -22,3 +22,6 @@ dist/
 !backend/tests/fixtures/
 !backend/tests/fixtures/**/*.pdf
 !backend/tests/fixtures/**/*.docx
+
+# Temporary PDF layout investigation helper
+backend/scripts/debug_pdf_words.py

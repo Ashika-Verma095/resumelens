@@ -3,14 +3,36 @@
 from io import BytesIO
 import re
 import unicodedata
+import math
+from typing import Any
 import pdfplumber
 from docx import Document
 from docx.oxml.table import CT_Tbl
 from docx.oxml.text.paragraph import CT_P
 from docx.table import Table
 from docx.text.paragraph import Paragraph
+from pdfplumber.page import Page
 
 from app.config import settings
+
+
+# Restrict split candidates to page interior so margins cannot look like columns.
+COLUMN_SEARCH_MIN_RATIO = 0.15
+COLUMN_SEARCH_MAX_RATIO = 0.85
+# Each detected column must contain a meaningful share of the page's words.
+MIN_COLUMN_WORD_RATIO = 0.15
+# Repeated vertical rows on both sides distinguish columns from wide word gaps.
+MIN_COLUMN_LINE_COUNT = 2
+# Use pdfplumber's default vertical tolerance when grouping words into rows.
+PDF_TEXT_LINE_Y_TOLERANCE = 3.0
+# Require a gap wider than normal inter-word spaces; the inspected PDF's gutter is 12.4%.
+MIN_GUTTER_WIDTH_RATIO = 0.08
+# A small number of full-width header words may cross an otherwise clear gutter.
+MAX_GUTTER_CROSSING_WORD_RATIO = 0.05
+# The inspected centered name sits in the top 5.3% of the page; allow a little more room.
+HEADER_SCAN_HEIGHT_RATIO = 0.12
+# Centered header words may sit beside, rather than cross, the detected gutter.
+HEADER_CENTER_TOLERANCE_RATIO = 0.08
 
 
 class UnsupportedFileTypeError(ValueError):
@@ -66,7 +88,130 @@ def _detect_file_type(file_bytes: bytes, filename: str) -> str:
 def _extract_pdf(file_bytes: bytes) -> str:
     """Extract text page by page from a PDF held in memory."""
     with pdfplumber.open(BytesIO(file_bytes)) as pdf:
-        return "\n".join(page.extract_text() or "" for page in pdf.pages)
+        return "\n".join(_extract_page_text(page) for page in pdf.pages)
+
+
+def _detect_column_split(words: list[dict[str, Any]], page_width: float) -> float | None:
+    """Find the widest clear vertical gutter separating two word groups."""
+    if len(words) < 2 or page_width <= 0:
+        return None
+
+    search_min = page_width * COLUMN_SEARCH_MIN_RATIO
+    search_max = page_width * COLUMN_SEARCH_MAX_RATIO
+    minimum_gap = page_width * MIN_GUTTER_WIDTH_RATIO
+    edges = {search_min, search_max}
+    for word in words:
+        for edge in (word["x0"], word["x1"]):
+            if search_min < edge < search_max:
+                edges.add(edge)
+
+    minimum_side_words = max(1, int(len(words) * MIN_COLUMN_WORD_RATIO + 0.9999))
+    maximum_crossing_words = max(
+        1, int(len(words) * MAX_GUTTER_CROSSING_WORD_RATIO + 0.9999)
+    )
+    widest_split: float | None = None
+    widest_gap = 0.0
+
+    sorted_edges = sorted(edges)
+    for gap_start, gap_end in zip(sorted_edges, sorted_edges[1:]):
+        gap_width = gap_end - gap_start
+        if gap_width < minimum_gap:
+            continue
+
+        split = (gap_start + gap_end) / 2
+        left_words = [word for word in words if word["x1"] <= split]
+        right_words = [word for word in words if word["x0"] >= split]
+        left_count = len(left_words)
+        right_count = len(right_words)
+        crossing_count = len(words) - left_count - right_count
+        if (
+            left_count >= minimum_side_words
+            and right_count >= minimum_side_words
+            and _count_word_lines(left_words) >= MIN_COLUMN_LINE_COUNT
+            and _count_word_lines(right_words) >= MIN_COLUMN_LINE_COUNT
+            and crossing_count <= maximum_crossing_words
+            and gap_width > widest_gap
+        ):
+            widest_split = split
+            widest_gap = gap_width
+
+    return widest_split
+
+
+def _count_word_lines(words: list[dict[str, Any]]) -> int:
+    """Count distinct horizontal rows using pdfplumber's default y tolerance."""
+    line_count = 0
+    line_top: float | None = None
+    for top in sorted(word["top"] for word in words):
+        if line_top is None or top - line_top > PDF_TEXT_LINE_Y_TOLERANCE:
+            line_count += 1
+            line_top = top
+    return line_count
+
+
+def _detect_header_region(
+    words: list[dict[str, Any]], split: float, page_width: float, page_height: float
+) -> tuple[float, str] | None:
+    """Find a top header and the page side(s) that contain it."""
+    scan_limit = page_height * HEADER_SCAN_HEIGHT_RATIO
+    center_tolerance = page_width * HEADER_CENTER_TOLERANCE_RATIO
+    crossing_words = [
+        word
+        for word in words
+        if word["top"] <= scan_limit
+        and word["x0"] < split < word["x1"]
+    ]
+    if crossing_words:
+        return max(word["bottom"] for word in crossing_words), "full"
+
+    header_words = [
+        word
+        for word in words
+        if word["top"] <= scan_limit
+        and abs((word["x0"] + word["x1"]) / 2 - page_width / 2) <= center_tolerance
+    ]
+    if not header_words:
+        return None
+
+    sides = {
+        "left" if word["x1"] <= split else "right"
+        for word in header_words
+    }
+    header_side = "full" if len(sides) > 1 else next(iter(sides))
+    return max(word["bottom"] for word in header_words), header_side
+
+
+def _extract_page_text(page: Page) -> str:
+    """Extract a single-column page normally or read its detected columns in order."""
+    words = page.extract_words()
+    split = _detect_column_split(words, page.width)
+    if split is None:
+        return page.extract_text() or ""
+
+    header_region = _detect_header_region(words, split, page.width, page.height)
+    blocks: list[str] = []
+    left_top = 0.0
+    right_top = 0.0
+    if header_region is not None:
+        header_bottom, header_side = header_region
+        if header_side == "left":
+            header_x0, header_x1 = 0, split
+            left_top = math.nextafter(header_bottom, math.inf)
+        elif header_side == "right":
+            header_x0, header_x1 = split, page.width
+            right_top = math.nextafter(header_bottom, math.inf)
+        else:
+            header_x0, header_x1 = 0, page.width
+            left_top = right_top = math.nextafter(header_bottom, math.inf)
+
+        header_text = page.crop((header_x0, 0, header_x1, header_bottom)).extract_text()
+        if header_text:
+            blocks.append(header_text)
+
+    left_text = page.crop((0, left_top, split, page.height)).extract_text()
+    right_text = page.crop((split, right_top, page.width, page.height)).extract_text()
+    blocks.extend(text for text in (left_text, right_text) if text)
+    return "\n".join(blocks)
 
 
 def _extract_docx(file_bytes: bytes) -> str:
