@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Node
+node_modules/
+dist/
+
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Generated documents (fixtures are intentionally kept under backend/tests/fixtures)
+*.pdf
+*.docx
+!backend/tests/fixtures/
+!backend/tests/fixtures/**/*.pdf
+!backend/tests/fixtures/**/*.docx
