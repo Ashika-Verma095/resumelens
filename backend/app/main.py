@@ -29,6 +29,7 @@ from app.services.scoring import (
     structure_quality_score,
 )
 from app.services.sections import detect_sections, extract_languages, get_section_status
+from app.services.suggestions import LLMClient, configured_gemini_client, get_suggestions
 
 logger = logging.getLogger(__name__)
 app = FastAPI(title="ResumeLens API")
@@ -91,6 +92,11 @@ def get_embedder() -> Embedder:
     return SentenceTransformerEmbedder()
 
 
+def get_llm_client() -> LLMClient | None:
+    """Provide an optional Gemini client without requiring a configured API key."""
+    return configured_gemini_client()
+
+
 @app.exception_handler(UnsupportedFileTypeError)
 @app.exception_handler(EmptyTextError)
 @app.exception_handler(CorruptFileError)
@@ -136,8 +142,9 @@ def analyze_resume(
     resume_file: UploadFile = File(...),
     job_description: str = Form(...),
     embedder: Embedder = Depends(get_embedder),
+    llm_client: LLMClient | None = Depends(get_llm_client),
 ) -> AnalyzeResponse:
-    """Parse and compare a resume without persisting its uploaded bytes."""
+    """Analyze an in-memory resume; FastAPI runs this sync route in its worker pool."""
     if not 100 <= len(job_description) <= 10_000:
         raise HTTPException(status_code=400, detail="Job description must be 100 to 10,000 characters.")
     content = resume_file.file.read(settings.max_file_size_bytes + 1)
@@ -165,7 +172,22 @@ def analyze_resume(
     resume_match_set = {skill.casefold() for skill in resume_skills}
     matched = [skill for skill in jd_skills if skill.casefold() in resume_match_set]
     missing = [skill for skill in jd_skills if skill.casefold() not in resume_match_set]
-    # Suggestions are intentionally deferred to Phase 4.
+    analysis_data = {
+        "matched_keywords": matched,
+        "missing_keywords": missing,
+        "other_terms": other_terms,
+        "sections_found": sections_found,
+        "sections_missing": sections_missing,
+        "warnings": date_section_warnings(resume_text, date_ranges),
+        "candidate_profile": asdict(profile),
+        "experience_months_estimate": estimate_experience_months(date_ranges),
+        "structure_breakdown": structure_breakdown,
+        "score_breakdown": dict(component_scores),
+        "overall_score": overall,
+        "resume_sections": sections,
+    }
+    # This synchronous endpoint is run by FastAPI in its worker pool, including HTTP I/O.
+    suggestions = get_suggestions(analysis_data, llm_client, enabled=settings.enable_llm)
     return AnalyzeResponse(
         overall_score=overall,
         score_breakdown=component_scores,
@@ -174,8 +196,8 @@ def analyze_resume(
         other_terms=other_terms,
         sections_found=sections_found,
         sections_missing=sections_missing,
-        warnings=date_section_warnings(resume_text, date_ranges),
-        suggestions=[],
+        warnings=analysis_data["warnings"],
+        suggestions=suggestions,
         candidate_profile=asdict(profile),
         experience_months_estimate=estimate_experience_months(date_ranges),
         languages_found=extract_languages(sections.get("languages", "")),

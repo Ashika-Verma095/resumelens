@@ -36,6 +36,28 @@ backend\.venv\Scripts\python.exe -m pytest -m slow
 
 Resume texts are split at sentence or paragraph boundaries into chunks capped at 240 model tokens; vectors for each source text are averaged. This keeps long resumes from being silently truncated. Check resolved versions with `backend\.venv\Scripts\python.exe -m pip freeze`.
 
+## Optional Gemini suggestions
+
+Rule-based suggestions always run first. Gemini is optional; without `GEMINI_API_KEY`, or with `ENABLE_LLM=false`, the API returns rule-based suggestions and makes no network request. `httpx==0.28.1` is included in runtime requirements for the Gemini Interactions REST client. No Gemini SDK is used. Requests set `store=false` so Gemini does not retain the interaction for later retrieval.
+
+When enabled with a key, selected resume section text is sent to Google's Gemini API. Before sending, the service redacts candidate name, email, phone, address, links, and contact-section text, and caps the total resume text at 6,000 characters. The raw job description and candidate profile object are not sent. Resume content is treated as untrusted data in a delimited prompt. Provider or validation failures fall back to rules.
+
+Configuration in `backend\.env.example`:
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `GEMINI_API_KEY` | empty | Optional Google AI Studio API key. |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Configurable Gemini model identifier. Verify current free-tier availability, quotas, and model naming in [Google's model documentation](https://ai.google.dev/gemini-api/docs/models) and [rate limits](https://ai.google.dev/gemini-api/docs/rate-limits) before use. |
+| `ENABLE_LLM` | `true` | Set false to use rule suggestions only. |
+| `LLM_TIMEOUT_SECONDS` | `10` | Single-attempt request timeout. |
+
+The real API test is marked `live` and requires both `GEMINI_API_KEY` and `RUN_GEMINI_LIVE_TEST=1`; ordinary tests never call the network. In PowerShell, opt in explicitly:
+
+```powershell
+$env:RUN_GEMINI_LIVE_TEST = "1"
+backend\.venv\Scripts\python.exe -m pytest -o addopts="" -m live
+```
+
 ## Optional scanned-PDF OCR
 
 The app first uses pdfplumber's text layer. If a PDF has fewer than 50 readable characters, it can use RapidOCR on up to three pages in memory. OCR is optional; without it, scanned PDFs return a clear `EmptyTextError`. The OCR package is loaded only on that fallback path.

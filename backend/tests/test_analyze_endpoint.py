@@ -1,13 +1,15 @@
 """API contract tests using synthetic in-memory resumes and fake embeddings."""
 
 from io import BytesIO
+from threading import get_ident
+from dataclasses import replace
 
 from docx import Document
 from fastapi.testclient import TestClient
 from reportlab.pdfgen import canvas
 
-from app.main import app, get_embedder
-from app.schemas import AnalyzeResponse
+from app.main import app, get_embedder, get_llm_client
+from app.schemas import AnalyzeResponse, Suggestion
 from app.config import settings
 
 
@@ -23,6 +25,7 @@ class FakeEmbedder:
 def _client() -> TestClient:
     """Return a client whose embedding dependency never loads a model."""
     app.dependency_overrides[get_embedder] = lambda: FakeEmbedder()
+    app.dependency_overrides[get_llm_client] = lambda: None
     return TestClient(app)
 
 
@@ -72,7 +75,7 @@ def test_analyze_docx_response_matches_schema_and_exposes_additive_fields() -> N
     assert validated.sections_found == ["summary", "skills", "experience", "education", "projects"]
     assert validated.score_breakdown.keyword_match is not None
     assert "python" in [skill.casefold() for skill in validated.matched_keywords]
-    assert validated.suggestions == []
+    assert all(suggestion.source == "rule" for suggestion in validated.suggestions)
     assert set(payload) == {
         "overall_score", "score_breakdown", "matched_keywords", "missing_keywords",
         "other_terms", "sections_found", "sections_missing", "warnings", "suggestions",
@@ -186,3 +189,73 @@ def test_routes_removed_after_analyze_pipeline_replaced_them() -> None:
     paths = {route.path for route in app.routes}
     assert "/api/parse" not in paths
     assert "/api/dev/preview" not in paths
+
+
+def test_analyze_merges_fake_llm_suggestions_without_network() -> None:
+    class FakeSuggestions:
+        def __init__(self) -> None:
+            self.called = False
+            self.thread_id = None
+
+        def generate_suggestions(self, payload):
+            self.called = True
+            self.thread_id = get_ident()
+            assert "morgan@example.test" not in str(payload)
+            return [
+                Suggestion(
+                    priority="medium", category="content", source="llm",
+                    text=f"Review relevant evidence in section example {index}.",
+                )
+                for index in range(5)
+            ]
+
+    fake = FakeSuggestions()
+    _client()
+    app.dependency_overrides[get_llm_client] = lambda: fake
+    response = TestClient(app).post(
+        "/api/analyze", files={"resume_file": ("resume.docx", _docx())},
+        data={"job_description": _jd()},
+    )
+    assert response.status_code == 200, response.text
+    parsed = AnalyzeResponse.model_validate(response.json())
+    assert fake.called
+    assert fake.thread_id != get_ident()
+    assert any(item.source == "llm" for item in parsed.suggestions)
+    assert 5 <= len(parsed.suggestions) <= 8
+
+
+def test_analyze_returns_rule_suggestions_when_fake_llm_fails() -> None:
+    class FailingSuggestions:
+        def generate_suggestions(self, payload):
+            raise TimeoutError("synthetic provider timeout")
+
+    _client()
+    app.dependency_overrides[get_llm_client] = lambda: FailingSuggestions()
+    response = TestClient(app).post(
+        "/api/analyze", files={"resume_file": ("resume.docx", _docx())},
+        data={"job_description": _jd()},
+    )
+    assert response.status_code == 200, response.text
+    suggestions = AnalyzeResponse.model_validate(response.json()).suggestions
+    assert 5 <= len(suggestions) <= 8
+    assert all(item.source == "rule" for item in suggestions)
+
+
+def test_analyze_with_llm_disabled_uses_rules_without_calling_client(monkeypatch) -> None:
+    class NeverCalled:
+        def generate_suggestions(self, payload):
+            raise AssertionError("disabled LLM client must not be called")
+
+    import app.main as main_module
+
+    monkeypatch.setattr(main_module, "settings", replace(settings, enable_llm=False))
+    _client()
+    app.dependency_overrides[get_llm_client] = lambda: NeverCalled()
+    response = TestClient(app).post(
+        "/api/analyze", files={"resume_file": ("resume.docx", _docx())},
+        data={"job_description": _jd()},
+    )
+    assert response.status_code == 200, response.text
+    suggestions = AnalyzeResponse.model_validate(response.json()).suggestions
+    assert 5 <= len(suggestions) <= 8
+    assert all(item.source == "rule" for item in suggestions)

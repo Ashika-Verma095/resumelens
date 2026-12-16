@@ -24,6 +24,17 @@ class CandidateProfileResponse(BaseModel):
     links: dict[str, str] = Field(default_factory=dict)
 
 
+class Suggestion(BaseModel):
+    """A concise, sourced resume improvement suggestion."""
+
+    model_config = {"extra": "forbid"}
+
+    priority: Literal["high", "medium", "low"]
+    category: Literal["keywords", "sections", "structure", "experience", "formatting", "content"]
+    text: str = Field(min_length=1, max_length=300)
+    source: Literal["rule", "llm"]
+
+
 class AnalyzeResponse(BaseModel):
     """Stable JSON shape returned by POST /api/analyze."""
 
@@ -35,7 +46,7 @@ class AnalyzeResponse(BaseModel):
     sections_found: list[str]
     sections_missing: list[str]
     warnings: list[str] = Field(default_factory=list)
-    suggestions: list[dict[str, str]] = Field(default_factory=list)
+    suggestions: list[Suggestion] = Field(default_factory=list)
     candidate_profile: CandidateProfileResponse
     experience_months_estimate: int | None
     languages_found: list[str]

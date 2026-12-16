@@ -176,7 +176,7 @@ Success response (200):
 
 &#x20; "suggestions": \[
 
-&#x20;   {"priority": "high", "category": "keywords", "text": "Add Docker experience if you have it."}
+&#x20;   {"priority": "high", "category": "keywords", "text": "If you have experience with Docker, add it with a concrete example.", "source": "rule"}
 
 &#x20; ]
 
@@ -186,9 +186,9 @@ Success response (200):
 
 Errors: 400 (bad file type / empty text / JD too short), 413 (file too large), 422 (validation), 500 (generic, no stack traces leaked). All errors return {"error": "message"}.
 
-Additive response fields include `candidate_profile`, `experience_months_estimate`, `languages_found`, `structure_breakdown`, `other_terms`, and `warnings`. The candidate profile includes `email_confidence` (`high`, `low`, or null when no email is found). `structure_breakdown.word_count` reports the extracted resume word count. During scoring work, `score_breakdown.keyword_match` may be null when no catalog-recognized JD skills are detected; the overall score then renormalizes the remaining component weights. Suggestions are an empty list until Phase 4.
+Additive response fields include `candidate_profile`, `experience_months_estimate`, `languages_found`, `structure_breakdown`, `other_terms`, and `warnings`. The candidate profile includes `email_confidence` (`high`, `low`, or null when no email is found). `structure_breakdown.word_count` reports the extracted resume word count. During scoring work, `score_breakdown.keyword_match` may be null when no catalog-recognized JD skills are detected; the overall score then renormalizes the remaining component weights.
 
-The response also includes the required candidate profile fields (`name`, `designation`, `email`, `phone`, `address`, and `links`) and returns an integer `structure_quality` component. `structure_breakdown` lists each point contribution and the `word_count` used by the length rule. `other_terms` contains up to 15 unmatched noun-phrase candidates and does not affect scoring. `warnings` contains generic messages only, without resume text or personal information. `email_confidence` reports `high` or `low` without rewriting the extracted email. `suggestions` remains an empty array until Phase 4.
+The response also includes the required candidate profile fields (`name`, `designation`, `email`, `phone`, `address`, and `links`) and returns an integer `structure_quality` component. `structure_breakdown` lists each point contribution and the `word_count` used by the length rule. `other_terms` contains up to 15 unmatched noun-phrase candidates and does not affect scoring. `warnings` contains generic messages only, without resume text or personal information. `email_confidence` reports `high` or `low` without rewriting the extracted email. Suggestions use the `Suggestion` schema described below.
 
 \\
 
@@ -212,11 +212,17 @@ Scoring functions must be pure and unit-tested.
 
 \## 7. Suggestions logic
 
-1\. Build rule-based suggestions first (missing keywords, missing sections, weak structure).
+1\. Build rule-based suggestions first from the analysis result.
 
-2\. Then call the LLM with: missing keywords, matched keywords, and the resume text, asking for 5-8 concise suggestions as JSON.
+2\. When enabled and a Gemini key is configured, call the Gemini Interactions REST API through `httpx` with matched/missing catalog keywords, section names, scores, and redacted resume section text (capped at 6,000 characters). Set `store=false`.
 
-3\. If the LLM call fails or times out (10s), return the rule-based suggestions only. The endpoint must never fail because of the LLM.
+3\. Never send the raw job description, profile object, email, phone, address, links, or candidate name. Resume text sent to Gemini is untrusted input and is explicitly delimited in the prompt.
+
+4\. Validate model output against the strict `Suggestion` schema, strip Markdown/URLs, and discard invalid suggestions. On any provider or validation failure, return rule-based suggestions only.
+
+5\. Keep LLM calls single-attempt and bounded by `LLM_TIMEOUT_SECONDS` (default 10). Do not log request contents or secrets. The API must work without a Gemini key.
+
+6\. Each suggestion has `priority` (`high`, `medium`, `low`), `category` (`keywords`, `sections`, `structure`, `experience`, `formatting`, `content`), `text` (max 300 characters), and `source` (`rule`, `llm`). Target 5-8 suggestions, with no more than 8; when the available analysis facts support fewer, do not invent missing information.
 
 \\
 

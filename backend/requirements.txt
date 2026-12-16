@@ -1,6 +1,7 @@
 # CPU-only torch wheels for Windows and Linux; avoids CUDA downloads.
 --extra-index-url https://download.pytorch.org/whl/cpu
 fastapi==0.115.12
+httpx==0.28.1
 uvicorn[standard]==0.34.2
 pydantic==2.11.4
 python-multipart==0.0.20
