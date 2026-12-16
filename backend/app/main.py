@@ -2,7 +2,7 @@
 
 import logging
 
-from fastapi import FastAPI, File, UploadFile
+from fastapi import FastAPI, File, Form, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.requests import Request
@@ -19,6 +19,8 @@ from app.services.parser import (
     UnsupportedFileTypeError,
     extract_text,
 )
+from app.services.keywords import compare_skills
+from app.services.sections import detect_sections, get_section_status
 
 logger = logging.getLogger(__name__)
 app = FastAPI(title="ResumeLens API")
@@ -135,4 +137,23 @@ async def parse_resume_endpoint(resume_file: UploadFile = File(...)) -> dict[str
         "filename": resume_file.filename or "",
         "char_count": len(text),
         "text": text,
+    }
+
+
+@app.post("/api/dev/preview")
+# TODO: remove in Phase 3
+async def dev_preview_endpoint(
+    resume_file: UploadFile = File(...),
+    job_description: str = Form(...),
+) -> dict[str, object]:
+    """Preview detected sections and known skills during Phase 2 development."""
+    content = await resume_file.read(settings.max_file_size_bytes + 1)
+    resume_text = extract_text(content, resume_file.filename or "")
+    sections = detect_sections(resume_text)
+    sections_found, sections_missing = get_section_status(sections)
+    return {
+        "sections": {name: section_text[:200] for name, section_text in sections.items()},
+        "sections_found": sections_found,
+        "sections_missing": sections_missing,
+        **compare_skills(resume_text, job_description),
     }
