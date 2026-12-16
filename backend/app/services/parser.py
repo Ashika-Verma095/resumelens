@@ -4,6 +4,8 @@ from io import BytesIO
 import re
 import unicodedata
 import math
+from functools import lru_cache
+import logging
 from typing import Any
 import pdfplumber
 from docx import Document
@@ -14,6 +16,8 @@ from docx.text.paragraph import Paragraph
 from pdfplumber.page import Page
 
 from app.config import settings
+
+logger = logging.getLogger(__name__)
 
 
 # Restrict split candidates to page interior so margins cannot look like columns.
@@ -33,6 +37,8 @@ MAX_GUTTER_CROSSING_WORD_RATIO = 0.05
 HEADER_SCAN_HEIGHT_RATIO = 0.12
 # Centered header words may sit beside, rather than cross, the detected gutter.
 HEADER_CENTER_TOLERANCE_RATIO = 0.08
+# Raster inspection showed scan headers may begin below the text-layer top margin.
+OCR_HEADER_SCAN_HEIGHT_RATIO = 0.20
 
 
 class UnsupportedFileTypeError(ValueError):
@@ -67,9 +73,32 @@ def extract_text(file_bytes: bytes, filename: str) -> str:
 
     cleaned = _clean_text(raw_text)
     if len(cleaned) < 50:
-        raise EmptyTextError(
-            "The document contains too little readable text. Scanned or image-only PDFs are not supported."
-        )
+        if file_type == "pdf" and settings.enable_ocr:
+            try:
+                raw_text = _ocr_pdf(file_bytes)
+            except ImportError as error:
+                raise EmptyTextError(
+                    "This PDF appears scanned or image-only. Install optional OCR with "
+                    "'backend\\.venv\\Scripts\\python.exe -m pip install -r backend\\requirements-ocr.txt' "
+                    "or set ENABLE_OCR=false."
+                ) from error
+            except Exception as error:
+                logger.exception("Optional PDF OCR failed", exc_info=error)
+                raise EmptyTextError(
+                    "OCR could not read this scanned PDF. Verify the optional OCR installation, "
+                    "then retry or set ENABLE_OCR=false."
+                ) from error
+            cleaned = _clean_text(_fix_common_ocr_errors(raw_text))
+        if len(cleaned) < 50:
+            if file_type == "pdf" and not settings.enable_ocr:
+                raise EmptyTextError(
+                    "This PDF appears scanned or image-only. Enable OCR with ENABLE_OCR=true and "
+                    "install backend\\requirements-ocr.txt."
+                )
+            raise EmptyTextError(
+                "The document contains too little readable text. Scanned or image-only PDFs need "
+                "OCR; check the scan quality or set ENABLE_OCR=false."
+            )
     return cleaned
 
 
@@ -89,6 +118,88 @@ def _extract_pdf(file_bytes: bytes) -> str:
     """Extract text page by page from a PDF held in memory."""
     with pdfplumber.open(BytesIO(file_bytes)) as pdf:
         return "\n".join(_extract_page_text(page) for page in pdf.pages)
+
+
+@lru_cache(maxsize=1)
+def _get_ocr_engine() -> Any:
+    """Load the optional CPU OCR engine only when a scanned PDF needs it."""
+    from rapidocr_onnxruntime import RapidOCR
+
+    return RapidOCR()
+
+
+def _ocr_pdf(file_bytes: bytes) -> str:
+    """OCR a bounded number of PDF pages in memory, preserving column order where possible."""
+    import numpy as np
+
+    engine = _get_ocr_engine()
+    page_texts: list[str] = []
+    with pdfplumber.open(BytesIO(file_bytes)) as pdf:
+        for page in pdf.pages[: settings.ocr_max_pages]:
+            safe_dpi = max(
+                1.0,
+                min(float(settings.ocr_dpi), 2400 * 72 / max(page.width, page.height)),
+            )
+            image = page.to_image(resolution=safe_dpi).original
+            result, _elapsed = engine(np.asarray(image))
+            page_texts.append(_order_ocr_lines(result or [], page.width, page.height))
+    return "\n".join(page_texts)
+
+
+def _order_ocr_lines(result: list[Any], page_width: float, page_height: float) -> str:
+    """Read OCR line boxes top-to-bottom, or left column then right when a gutter is clear."""
+    lines: list[tuple[dict[str, float], str]] = []
+    for item in result:
+        if len(item) < 2 or not item[1]:
+            continue
+        box = item[0]
+        xs = [float(point[0]) for point in box]
+        ys = [float(point[1]) for point in box]
+        lines.append(({
+            "x0": min(xs), "x1": max(xs), "top": min(ys), "bottom": max(ys),
+            "text": str(item[1]),
+        }, str(item[1])))
+    words = [box for box, _line in lines]
+    # OCR coordinates are pixels; use the word-box dimensions rather than PDF points.
+    raster_width = max((box["x1"] for box in words), default=page_width)
+    raster_height = max((box["bottom"] for box in words), default=page_height)
+    split = _detect_column_split(words, raster_width)
+    if split is None:
+        return "\n".join(text for _box, text in sorted(lines, key=lambda pair: (pair[0]["top"], pair[0]["x0"])))
+
+    header = _detect_header_region(
+        words, split, raster_width, raster_height, OCR_HEADER_SCAN_HEIGHT_RATIO
+    )
+    header_lines: list[tuple[dict[str, float], str]] = []
+    left_lines: list[tuple[dict[str, float], str]] = []
+    right_lines: list[tuple[dict[str, float], str]] = []
+    header_bottom = header[0] if header else -1.0
+    header_side = header[1] if header else ""
+    for box, text in lines:
+        if header and box["top"] <= header_bottom:
+            if header_side == "full" or (header_side == "left" and box["x1"] <= split) or (header_side == "right" and box["x0"] >= split):
+                header_lines.append((box, text))
+                continue
+        (left_lines if box["x1"] <= split else right_lines).append((box, text))
+    ordered = header_lines + sorted(left_lines, key=lambda pair: pair[0]["top"]) + sorted(right_lines, key=lambda pair: pair[0]["top"])
+    return "\n".join(text for _box, text in ordered)
+
+
+def _fix_common_ocr_errors(text: str) -> str:
+    """Apply only low-risk typography cleanup to OCR output, never word substitutions."""
+    # Join OCR-inserted spaces only around email punctuation on lines containing an @ sign.
+    fixed_lines: list[str] = []
+    for line in text.splitlines():
+        # Replace an undecodable dash only when it visibly separates date atoms.
+        line = re.sub(
+            r"(?<=\d)\s*\ufffd\s*(?=(?:\d{4}|present\b|current\b|till\s+date\b|to\s+date\b))",
+            " - ", line, flags=re.IGNORECASE,
+        )
+        if "@" in line:
+            line = re.sub(r"\s*@\s*", "@", line)
+            line = re.sub(r"(?<=\w)\s*\.\s*(?=\w)", ".", line)
+        fixed_lines.append(line)
+    return "\n".join(fixed_lines)
 
 
 def _detect_column_split(words: list[dict[str, Any]], page_width: float) -> float | None:
@@ -150,25 +261,28 @@ def _count_word_lines(words: list[dict[str, Any]]) -> int:
 
 
 def _detect_header_region(
-    words: list[dict[str, Any]], split: float, page_width: float, page_height: float
+    words: list[dict[str, Any]], split: float, page_width: float, page_height: float,
+    scan_height_ratio: float = HEADER_SCAN_HEIGHT_RATIO,
 ) -> tuple[float, str] | None:
     """Find a top header and the page side(s) that contain it."""
-    scan_limit = page_height * HEADER_SCAN_HEIGHT_RATIO
+    scan_limit = page_height * scan_height_ratio
     center_tolerance = page_width * HEADER_CENTER_TOLERANCE_RATIO
+    header_scan_words = [word for word in words if word["top"] <= scan_limit]
+    header_scan_words = _exclude_section_heading_lines(header_scan_words, split)
     crossing_words = [
         word
-        for word in words
-        if word["top"] <= scan_limit
-        and word["x0"] < split < word["x1"]
+        for word in header_scan_words
+        if word["x0"] < split < word["x1"]
+        and not _is_section_heading_word(word)
     ]
     if crossing_words:
         return max(word["bottom"] for word in crossing_words), "full"
 
     header_words = [
         word
-        for word in words
-        if word["top"] <= scan_limit
-        and abs((word["x0"] + word["x1"]) / 2 - page_width / 2) <= center_tolerance
+        for word in header_scan_words
+        if abs((word["x0"] + word["x1"]) / 2 - page_width / 2) <= center_tolerance
+        and not _is_section_heading_word(word)
     ]
     if not header_words:
         return None
@@ -177,8 +291,54 @@ def _detect_header_region(
         "left" if word["x1"] <= split else "right"
         for word in header_words
     }
-    header_side = "full" if len(sides) > 1 else next(iter(sides))
+    # A centered single-column heading can sit near the page center; require evidence on both sides.
+    if len(sides) < 2:
+        return None
+    header_side = "full"
     return max(word["bottom"] for word in header_words), header_side
+
+
+def _exclude_section_heading_lines(words: list[dict[str, Any]], split: float) -> list[dict[str, Any]]:
+    """Remove word groups that combine into a recognized heading, not a page header."""
+    lines: list[list[dict[str, Any]]] = []
+    for word in sorted(words, key=lambda item: (item["top"], item["x0"])):
+        side = _word_column(word, split)
+        line = next((items for items in lines
+                     if _word_column(items[0], split) == side
+                     and abs(items[0]["top"] - word["top"]) <= PDF_TEXT_LINE_Y_TOLERANCE), None)
+        if line is None:
+            lines.append([word])
+        else:
+            line.append(word)
+    excluded_ids: set[int] = set()
+    for line in lines:
+        line_text = " ".join(str(item.get("text", "")) for item in sorted(line, key=lambda item: item["x0"]))
+        from app.services.sections import _detect_heading
+
+        heading, _body = _detect_heading(line_text)
+        if heading is not None and heading != "other":
+            excluded_ids.update(id(item) for item in line)
+    return [word for word in words if id(word) not in excluded_ids]
+
+
+def _word_column(word: dict[str, Any], split: float) -> str:
+    """Classify a word box relative to the detected gutter."""
+    if word["x1"] <= split:
+        return "left"
+    if word["x0"] >= split:
+        return "right"
+    return "crossing"
+
+
+def _is_section_heading_word(word: dict[str, Any]) -> bool:
+    """Avoid mistaking a centered section heading for a full-width document header."""
+    text = str(word.get("text", ""))
+    if not text:
+        return False
+    from app.services.sections import _detect_heading
+
+    heading, _body = _detect_heading(text)
+    return heading is not None and heading != "other"
 
 
 def _extract_page_text(page: Page) -> str:

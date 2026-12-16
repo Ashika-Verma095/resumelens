@@ -6,6 +6,8 @@ from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
 
 from app.services.parser import _detect_column_split, extract_text
+from app.services.sections import detect_sections
+from app.services.profile import extract_profile
 
 
 def _make_pdf(draw_pages) -> bytes:
@@ -152,3 +154,19 @@ def test_bullet_heavy_left_column_keeps_bullet_markers() -> None:
     assert max(text.index(marker) for marker in ["BULLET_COLUMN_FIRST", "BULLET_COLUMN_SECOND", "BULLET_COLUMN_THIRD"]) < min(
         text.index(marker) for marker in right
     )
+
+
+def test_searchable_two_column_pdf_with_ocr_like_noise() -> None:
+    left = ["PHONE", "+91 98O65 43I21", "S K I L L S", "Python, SQL"]
+    right = ["Work Experlence", "Built dependable services.", "EDUCATION", "Degree details."]
+    pdf_bytes = _make_pdf(
+        [lambda pdf: (_draw_lines(pdf, 32, 730, left), _draw_lines(pdf, 340, 730, right))]
+    )
+
+    text = extract_text(pdf_bytes, "noisy-two-column.pdf")
+    sections = detect_sections(text)
+    profile = extract_profile(text)
+
+    assert sections["skills"] == "Python, SQL"
+    assert sections["experience"] == "Built dependable services."
+    assert profile.phone == "+919806543121"

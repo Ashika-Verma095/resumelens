@@ -7,6 +7,7 @@ from app.services.keywords import (
     _load_skill_data,
     compare_skills,
     extract_skill_candidates,
+    extract_skills_from_section,
     extract_skills,
 )
 
@@ -69,3 +70,34 @@ def test_candidate_extraction_filters_generic_and_stopword_phrases() -> None:
     assert len(candidates) <= 15
     assert all(candidate not in {"the", "and", "with", "team", "company", "experience"} for candidate in candidates)
     assert not any({"team", "company", "experience"} & set(candidate.split()) for candidate in candidates)
+
+
+def test_skills_section_splits_categories_and_preserves_unknown_casing() -> None:
+    items = extract_skills_from_section(
+        "Languages: Python, Java\nTools: Git | Docker\n- Unreal Engine\nCommunication; Good; Python"
+    )
+
+    assert items == [
+        {"raw": "Python", "canonical": "python"},
+        {"raw": "Java", "canonical": "java"},
+        {"raw": "Git", "canonical": "git"},
+        {"raw": "Docker", "canonical": "docker"},
+        {"raw": "Unreal Engine", "canonical": None},
+        {"raw": "Communication", "canonical": "communication"},
+    ]
+
+
+def test_skill_section_keeps_ci_cd_and_node_js_as_single_entries() -> None:
+    items = extract_skills_from_section("Node.js / CI/CD; C++; C#; .NET")
+
+    assert [item["canonical"] for item in items] == ["node.js", "ci/cd", "c++", "c#", ".net"]
+
+
+def test_compare_excludes_spoken_languages_from_technical_skill_results() -> None:
+    result = compare_skills(
+        "LANGUAGES\nJava, Hindi\nSKILLS\nPython",
+        "Java and Python required.",
+    )
+
+    assert result["resume_skills"] == ["python"]
+    assert result["missing"] == ["java"]

@@ -15,6 +15,9 @@ GENERIC_CANDIDATE_WORDS = {
     "team", "company", "experience", "candidate", "resume", "job", "role",
     "work", "skill", "skills", "responsibility", "responsibilities", "business",
 }
+GENERIC_SKILL_ITEMS = {"team", "work", "good", "responsible", "responsibilities", "experience"}
+_SKILL_ITEM_SPLIT = re.compile(r"[,;|\n•●▪◦‣]+|\s+/\s+")
+_CATEGORY_PREFIX = re.compile(r"^\s*(?:languages?|tools?|frameworks?|platforms?|databases?|methodologies|testing|skills?)\s*:\s*", re.I)
 
 
 @lru_cache(maxsize=1)
@@ -83,6 +86,35 @@ def extract_skills(text: str) -> list[str]:
     return found
 
 
+def extract_skills_from_section(section_text: str) -> list[dict[str, str | None]]:
+    """Split a skills section into raw entries and known canonical names.
+
+    Unknown non-generic entries are preserved verbatim as raw values rather than discarded.
+    Slash separators surrounded by whitespace split items; names such as Node.js and CI/CD stay intact.
+    """
+    entries: list[dict[str, str | None]] = []
+    seen: set[str] = set()
+    aliases = _load_alias_lookup()
+    for line in section_text.splitlines():
+        line = _CATEGORY_PREFIX.sub("", line)
+        for part in _SKILL_ITEM_SPLIT.split(line):
+            raw = re.sub(r"^\s*[-*]+\s*", "", part).strip()
+            raw = re.sub(r"\s+", " ", raw)
+            if not raw or raw.casefold() in GENERIC_SKILL_ITEMS:
+                continue
+            folded = raw.casefold()
+            canonical = aliases.get(folded)
+            if canonical is None:
+                matches = extract_skills(raw)
+                canonical = matches[0] if len(matches) == 1 else None
+            dedupe_key = f"canonical:{canonical}" if canonical else f"raw:{folded}"
+            if dedupe_key in seen:
+                continue
+            seen.add(dedupe_key)
+            entries.append({"raw": raw, "canonical": canonical})
+    return entries
+
+
 def _is_ambiguous_short_skill(canonical: str, match: re.Match[str], text: str) -> bool:
     """Require nearby language or programming cues for very short skill names."""
     if canonical not in {"c", "r", "go"}:
@@ -142,9 +174,21 @@ def extract_skill_candidates(text: str) -> list[str]:
     return candidates
 
 
-def compare_skills(resume_text: str, jd_text: str) -> dict[str, list[str]]:
+def compare_skills(resume_text: str, jd_text: str) -> dict[str, Any]:
     """Compare recognized resume and JD skills, and surface unknown JD phrases."""
-    resume_skills = extract_skills(resume_text)
+    from app.services.sections import detect_sections
+
+    sections = detect_sections(resume_text)
+    skill_items = extract_skills_from_section(sections.get("skills", ""))
+    # Languages (spoken) are excluded from technical resume matching.
+    non_language_text = "\n".join(
+        section for name, section in sections.items() if name != "languages"
+    ) or resume_text
+    resume_skills = extract_skills(non_language_text)
+    resume_skills.extend(
+        item["canonical"] for item in skill_items
+        if item["canonical"] and item["canonical"] not in resume_skills
+    )
     jd_skills = extract_skills(jd_text)
     resume_set = set(resume_skills)
     jd_set = set(jd_skills)
@@ -154,4 +198,5 @@ def compare_skills(resume_text: str, jd_text: str) -> dict[str, list[str]]:
         "matched": [skill for skill in jd_skills if skill in resume_set],
         "missing": [skill for skill in jd_skills if skill not in resume_set],
         "extra_jd_candidates": extract_skill_candidates(jd_text),
+        "resume_skill_items": skill_items,
     }
