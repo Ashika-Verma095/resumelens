@@ -17,6 +17,25 @@ If you choose to activate the venv in PowerShell, run `backend\.venv\Scripts\Act
 The curated `backend/app/data/skills.json` catalog is intended for manual review and editing.
 After installation, use the command above to download the English model required for conservative noun-phrase candidate extraction.
 
+## Scoring model
+
+The scoring service uses `sentence-transformers==6.3.0`, `scikit-learn==1.9.1` (a Sentence Transformers runtime dependency), and CPU-only `torch==2.11.0+cpu`. Install the CPU wheel from the PyTorch CPU index before the requirements file to avoid CUDA packages. The embedding service loads `sentence-transformers/all-MiniLM-L6-v2` lazily on the first real analysis request and downloads about 91 MB of model data then. Unit and endpoint tests use fake embeddings and do not download model data.
+
+The local install commands should include the CPU wheel install before requirements:
+
+```powershell
+backend\.venv\Scripts\python.exe -m pip install torch==2.11.0+cpu --index-url https://download.pytorch.org/whl/cpu
+backend\.venv\Scripts\python.exe -m pip install -r backend\requirements-dev.txt
+```
+
+Run the optional real-model integration test explicitly with:
+
+```powershell
+backend\.venv\Scripts\python.exe -m pytest -m slow
+```
+
+Resume texts are split at sentence or paragraph boundaries into chunks capped at 240 model tokens; vectors for each source text are averaged. This keeps long resumes from being silently truncated. Check resolved versions with `backend\.venv\Scripts\python.exe -m pip freeze`.
+
 ## Optional scanned-PDF OCR
 
 The app first uses pdfplumber's text layer. If a PDF has fewer than 50 readable characters, it can use RapidOCR on up to three pages in memory. OCR is optional; without it, scanned PDFs return a clear `EmptyTextError`. The OCR package is loaded only on that fallback path.

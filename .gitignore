@@ -25,3 +25,5 @@ dist/
 
 # Temporary PDF layout investigation helper
 backend/scripts/debug_pdf_words.py
+backend/scripts/debug_resume.py
+backend/scripts/debug_analyze.py

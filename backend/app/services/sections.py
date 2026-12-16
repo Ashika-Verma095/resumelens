@@ -92,6 +92,15 @@ def get_section_status(sections: dict[str, str]) -> tuple[list[str], list[str]]:
     return found, [name for name in EXPECTED_CORE_SECTIONS if name not in found]
 
 
+def extract_languages(section_text: str) -> list[str]:
+    """Split visible spoken-language entries without treating them as technical skills."""
+    items: list[str] = []
+    for line in section_text.splitlines():
+        line = re.sub(r"^\s*[-*•●▪◦‣]+\s*", "", line)
+        items.extend(part.strip() for part in re.split(r"[,;|]+", line) if part.strip())
+    return items
+
+
 def _detect_heading(line: str) -> tuple[str | None, str]:
     """Return a recognized heading and same-line body, if present."""
     candidate = line.strip()
