@@ -29,8 +29,13 @@ MIN_COLUMN_WORD_RATIO = 0.15
 MIN_COLUMN_LINE_COUNT = 2
 # Use pdfplumber's default vertical tolerance when grouping words into rows.
 PDF_TEXT_LINE_Y_TOLERANCE = 3.0
-# Require a gap wider than normal inter-word spaces; the inspected PDF's gutter is 12.4%.
-MIN_GUTTER_WIDTH_RATIO = 0.08
+# Allow narrow real gutters while retaining an absolute and page-relative floor.
+MIN_GUTTER_ABSOLUTE_WIDTH = 10.0
+MIN_GUTTER_WIDTH_RATIO = 0.02
+# A true gutter should be clearly larger than ordinary word spacing.
+GUTTER_TO_WORD_SPACE_RATIO = 3.0
+# Require a clear gutter on most rows that have words on both sides of it.
+MIN_CLEAR_GUTTER_LINE_RATIO = 0.70
 # A small number of full-width header words may cross an otherwise clear gutter.
 MAX_GUTTER_CROSSING_WORD_RATIO = 0.05
 # The inspected centered name sits in the top 5.3% of the page; allow a little more room.
@@ -59,11 +64,18 @@ class CorruptFileError(ValueError):
 
 def extract_text(file_bytes: bytes, filename: str) -> str:
     """Extract clean text from an in-memory PDF or DOCX upload."""
+    text, _source = extract_text_with_source(file_bytes, filename)
+    return text
+
+
+def extract_text_with_source(file_bytes: bytes, filename: str) -> tuple[str, str]:
+    """Return cleaned text and its extraction source without persisting upload bytes."""
     if len(file_bytes) > settings.max_file_size_bytes:
         raise FileTooLargeError(
             f"File exceeds the maximum size of {settings.max_file_size_mb} MB."
         )
     file_type = _detect_file_type(file_bytes, filename)
+    source = "text_layer" if file_type == "pdf" else "docx"
     try:
         raw_text = _extract_pdf(file_bytes) if file_type == "pdf" else _extract_docx(file_bytes)
     except CorruptFileError:
@@ -89,6 +101,7 @@ def extract_text(file_bytes: bytes, filename: str) -> str:
                     "then retry or set ENABLE_OCR=false."
                 ) from error
             cleaned = _clean_text(_fix_common_ocr_errors(raw_text))
+            source = "ocr"
         if len(cleaned) < 50:
             if file_type == "pdf" and not settings.enable_ocr:
                 raise EmptyTextError(
@@ -99,7 +112,7 @@ def extract_text(file_bytes: bytes, filename: str) -> str:
                 "The document contains too little readable text. Scanned or image-only PDFs need "
                 "OCR; check the scan quality or set ENABLE_OCR=false."
             )
-    return cleaned
+    return cleaned, source
 
 
 def _detect_file_type(file_bytes: bytes, filename: str) -> str:
@@ -202,14 +215,19 @@ def _fix_common_ocr_errors(text: str) -> str:
     return "\n".join(fixed_lines)
 
 
-def _detect_column_split(words: list[dict[str, Any]], page_width: float) -> float | None:
+def _detect_column_split(
+    words: list[dict[str, Any]], page_width: float, page: Page | None = None,
+) -> float | None:
     """Find the widest clear vertical gutter separating two word groups."""
     if len(words) < 2 or page_width <= 0:
         return None
 
     search_min = page_width * COLUMN_SEARCH_MIN_RATIO
     search_max = page_width * COLUMN_SEARCH_MAX_RATIO
-    minimum_gap = page_width * MIN_GUTTER_WIDTH_RATIO
+    minimum_gap = max(MIN_GUTTER_ABSOLUTE_WIDTH, page_width * MIN_GUTTER_WIDTH_RATIO)
+    word_lines = _group_word_lines(words)
+    typical_spacing = _typical_word_spacing(word_lines, page_width)
+    minimum_gap = max(minimum_gap, typical_spacing * GUTTER_TO_WORD_SPACE_RATIO)
     edges = {search_min, search_max}
     for word in words:
         for edge in (word["x0"], word["x1"]):
@@ -235,29 +253,84 @@ def _detect_column_split(words: list[dict[str, Any]], page_width: float) -> floa
         left_count = len(left_words)
         right_count = len(right_words)
         crossing_count = len(words) - left_count - right_count
+        eligible_line_count = 0
+        clear_line_count = 0
+        for line in word_lines:
+            has_left = any(word["x1"] <= split for word in line)
+            has_right = any(word["x0"] >= split for word in line)
+            if has_left and has_right:
+                eligible_line_count += 1
+                if not any(word["x0"] < split < word["x1"] for word in line):
+                    clear_line_count += 1
+        clear_line_ratio = clear_line_count / eligible_line_count if eligible_line_count else 0.0
         if (
             left_count >= minimum_side_words
             and right_count >= minimum_side_words
-            and _count_word_lines(left_words) >= MIN_COLUMN_LINE_COUNT
-            and _count_word_lines(right_words) >= MIN_COLUMN_LINE_COUNT
+            and len(_group_word_lines(left_words)) >= MIN_COLUMN_LINE_COUNT
+            and len(_group_word_lines(right_words)) >= MIN_COLUMN_LINE_COUNT
             and crossing_count <= maximum_crossing_words
+            and eligible_line_count >= MIN_COLUMN_LINE_COUNT
+            and clear_line_ratio >= MIN_CLEAR_GUTTER_LINE_RATIO
             and gap_width > widest_gap
         ):
             widest_split = split
             widest_gap = gap_width
 
+    if widest_split is not None and page is not None:
+        if _is_dominant_table_layout(page, widest_split, words):
+            return None
     return widest_split
 
 
-def _count_word_lines(words: list[dict[str, Any]]) -> int:
-    """Count distinct horizontal rows using pdfplumber's default y tolerance."""
-    line_count = 0
-    line_top: float | None = None
-    for top in sorted(word["top"] for word in words):
-        if line_top is None or top - line_top > PDF_TEXT_LINE_Y_TOLERANCE:
-            line_count += 1
-            line_top = top
-    return line_count
+def _group_word_lines(words: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """Group word boxes by their top coordinate using the PDF line tolerance."""
+    lines: list[list[dict[str, Any]]] = []
+    line_tops: list[float] = []
+    for word in sorted(words, key=lambda item: (item["top"], item["x0"])):
+        matching_index = next(
+            (index for index, top in enumerate(line_tops)
+             if abs(top - word["top"]) <= PDF_TEXT_LINE_Y_TOLERANCE),
+            None,
+        )
+        if matching_index is None:
+            line_tops.append(word["top"])
+            lines.append([word])
+        else:
+            lines[matching_index].append(word)
+    return lines
+
+
+def _typical_word_spacing(lines: list[list[dict[str, Any]]], page_width: float) -> float:
+    """Estimate ordinary inter-word gaps, excluding page-scale blank regions."""
+    gaps: list[float] = []
+    for line in lines:
+        ordered = sorted(line, key=lambda word: word["x0"])
+        for left, right in zip(ordered, ordered[1:]):
+            gap = right["x0"] - left["x1"]
+            if 0 < gap < page_width * MIN_GUTTER_WIDTH_RATIO:
+                gaps.append(gap)
+    if not gaps:
+        return 0.0
+    return sorted(gaps)[len(gaps) // 2]
+
+
+def _is_dominant_table_layout(page: Page, split: float, words: list[dict[str, Any]]) -> bool:
+    """Avoid treating a page dominated by a wide, ruled table as resume columns."""
+    try:
+        tables = page.find_tables()
+    except Exception:
+        return False
+    for table in tables:
+        x0, _top, x1, _bottom = table.bbox
+        if x0 < split < x1 and x1 - x0 >= page.width * 0.75:
+            table_words = [
+                word for word in words
+                if x0 <= word["x0"] and word["x1"] <= x1
+                and table.bbox[1] <= word["top"] <= table.bbox[3]
+            ]
+            if len(table_words) / max(len(words), 1) >= 0.70:
+                return True
+    return False
 
 
 def _detect_header_region(
@@ -344,7 +417,7 @@ def _is_section_heading_word(word: dict[str, Any]) -> bool:
 def _extract_page_text(page: Page) -> str:
     """Extract a single-column page normally or read its detected columns in order."""
     words = page.extract_words()
-    split = _detect_column_split(words, page.width)
+    split = _detect_column_split(words, page.width, page)
     if split is None:
         return page.extract_text() or ""
 

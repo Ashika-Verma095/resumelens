@@ -4,8 +4,10 @@ from io import BytesIO
 
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
+import pdfplumber
 
-from app.services.parser import _detect_column_split, extract_text
+from app.services.parser import _detect_column_split, _extract_page_text, extract_text
+from app.services.dates import extract_date_ranges
 from app.services.sections import detect_sections
 from app.services.profile import extract_profile
 
@@ -170,3 +172,89 @@ def test_searchable_two_column_pdf_with_ocr_like_noise() -> None:
     assert sections["skills"] == "Python, SQL"
     assert sections["experience"] == "Built dependable services."
     assert profile.phone == "+919806543121"
+
+
+def test_narrow_gutter_keeps_experience_heading_and_dates_together() -> None:
+    left = [
+        "LEFT CONTACT MARKER",
+        "CONTACT INFO",
+        "TECHNICAL SKILLS",
+        "Python FastAPI SQL",
+        "SIDEBAR ITEM ALPHA",
+        "SIDEBAR ITEM BRAVO",
+    ]
+    right = [
+        "PROFESSIONAL EXPERIENCE",
+        "Synthetic Engineer | Example Organization",
+        "April 2023 - Present",
+        "- Built reliable backend services.",
+        "SECOND_EXPERIENCE_MARKER",
+        "THIRD_EXPERIENCE_MARKER",
+    ]
+
+    def draw(pdf) -> None:
+        pdf.setFont("Helvetica", 10)
+        _draw_lines(pdf, 48, 650, left, gap=28)
+        _draw_lines(pdf, 188.3, 650, right, gap=28)
+
+    pdf_bytes = _make_pdf([draw])
+    with pdfplumber.open(BytesIO(pdf_bytes)) as pdf:
+        page = pdf.pages[0]
+        split = _detect_column_split(page.extract_words(), page.width, page)
+        assert split is not None
+        # The requested narrow layout has a roughly 3% gutter.
+        words = page.extract_words()
+        left_edge = max(word["x1"] for word in words if word["x1"] <= split)
+        right_edge = min(word["x0"] for word in words if word["x0"] >= split)
+        assert 0.02 <= (right_edge - left_edge) / page.width <= 0.05
+
+    text = extract_text(pdf_bytes, "narrow-columns.pdf")
+    sections = detect_sections(text)
+    dates = extract_date_ranges(text)
+    assert sections["experience"].startswith("Synthetic Engineer")
+    assert "April 2023 - Present" in sections["experience"]
+    assert any(item.section == "experience" and item.is_present for item in dates)
+    assert max(text.index(marker) for marker in left) < min(text.index(marker) for marker in right)
+
+
+def test_wide_spaced_single_column_and_tabbed_header_are_not_columns() -> None:
+    def draw(pdf) -> None:
+        pdf.drawCentredString(306, 750, "CENTERED SYNTHETIC TITLE")
+        # Simulate a tab-separated two-item header as separated text runs.
+        pdf.drawString(85, 720, "HEADER_LEFT_ITEM")
+        pdf.drawString(430, 720, "HEADER_RIGHT_ITEM")
+        pdf.drawCentredString(306, 680, "A centered synthetic sentence with deliberate word spacing")
+        pdf.drawCentredString(306, 650, "A second long sentence remains in one reading column")
+        pdf.drawString(80, 610, "FINAL_SINGLE_COLUMN_MARKER")
+
+    pdf_bytes = _make_pdf([draw])
+    with pdfplumber.open(BytesIO(pdf_bytes)) as pdf:
+        page = pdf.pages[0]
+        assert _detect_column_split(page.extract_words(), page.width, page) is None
+    text = extract_text(pdf_bytes, "wide-spaced-single-column.pdf")
+    _assert_order(text, [
+        "CENTERED SYNTHETIC TITLE", "HEADER_LEFT_ITEM", "HEADER_RIGHT_ITEM",
+        "A centered synthetic sentence", "A second long sentence", "FINAL_SINGLE_COLUMN_MARKER",
+    ])
+
+
+def test_ruled_wide_table_is_not_detected_as_resume_columns() -> None:
+    def draw(pdf) -> None:
+        x_edges = [50, 300, 560]
+        y_edges = [740, 710, 680, 650, 620]
+        for x in x_edges:
+            pdf.line(x, y_edges[-1], x, y_edges[0])
+        for y in y_edges:
+            pdf.line(x_edges[0], y, x_edges[-1], y)
+        for row, y in enumerate(y_edges[1:], start=1):
+            pdf.drawString(60, y + 8, f"TABLE_ROW_{row}_LEFT")
+            pdf.drawString(310, y + 8, f"TABLE_ROW_{row}_RIGHT")
+
+    pdf_bytes = _make_pdf([draw])
+    with pdfplumber.open(BytesIO(pdf_bytes)) as pdf:
+        page = pdf.pages[0]
+        assert page.find_tables()
+        assert _detect_column_split(page.extract_words(), page.width, page) is None
+        text = _extract_page_text(page)
+    assert "TABLE_ROW_1_LEFT" in text
+    assert "TABLE_ROW_4_RIGHT" in text

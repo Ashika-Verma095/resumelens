@@ -68,7 +68,9 @@ def structure_quality_score(
         points["reasonable_length"] = 10
     if getattr(profile, "name", None):
         points["name"] = 10
-    return sum(points.values()), points
+    score = sum(points.values())
+    points["word_count"] = word_count
+    return score, points
 
 
 def calculate_overall_score(

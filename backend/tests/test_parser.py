@@ -16,6 +16,7 @@ from app.services.parser import (
     _clean_text,
     _fix_common_ocr_errors,
     extract_text,
+    extract_text_with_source,
 )
 
 
@@ -50,6 +51,13 @@ def test_docx_paragraph_and_table_content() -> None:
 
 def test_generated_pdf_content() -> None:
     assert LONG_TEXT in extract_text(make_pdf(), "resume.pdf")
+
+
+def test_generated_pdf_reports_text_layer_source() -> None:
+    text, source = extract_text_with_source(make_pdf(), "resume.pdf")
+
+    assert LONG_TEXT in text
+    assert source == "text_layer"
 
 
 def test_unsupported_extension() -> None:

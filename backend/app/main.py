@@ -14,14 +14,14 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.config import settings
 from app.schemas import AnalyzeResponse
-from app.services.dates import estimate_experience_months, extract_date_ranges
+from app.services.dates import date_section_warnings, estimate_experience_months, extract_date_ranges
 from app.services.embeddings import Embedder, SentenceTransformerEmbedder
 from app.services.keywords import (
     compare_skills, extract_skills_from_section,
 )
 from app.services.parser import (
     CorruptFileError, EmptyTextError, FileTooLargeError,
-    UnsupportedFileTypeError, extract_text,
+    UnsupportedFileTypeError, extract_text_with_source,
 )
 from app.services.profile import extract_profile
 from app.services.scoring import (
@@ -141,22 +141,22 @@ def analyze_resume(
     if not 100 <= len(job_description) <= 10_000:
         raise HTTPException(status_code=400, detail="Job description must be 100 to 10,000 characters.")
     content = resume_file.file.read(settings.max_file_size_bytes + 1)
-    resume_text = extract_text(content, resume_file.filename or "")
+    resume_text, extraction_source = extract_text_with_source(content, resume_file.filename or "")
     sections = detect_sections(resume_text)
     sections_found, sections_missing = get_section_status(sections)
-    profile = extract_profile(resume_text)
+    profile = extract_profile(resume_text, email_from_ocr=extraction_source == "ocr")
     date_ranges = extract_date_ranges(resume_text)
 
     comparison = compare_skills(resume_text, job_description)
     resume_skills = list(comparison["resume_skills"])
     for item in extract_skills_from_section(sections.get("skills", "")):
-        value = item["canonical"] or item["raw"]
+        value = item["canonical"]
+        if value is None:
+            continue
         if value.casefold() not in {skill.casefold() for skill in resume_skills}:
             resume_skills.append(value)
     jd_skills = list(comparison["jd_skills"])
-    for candidate in comparison["extra_jd_candidates"]:
-        if candidate.casefold() not in {skill.casefold() for skill in jd_skills}:
-            jd_skills.append(candidate)
+    other_terms = list(comparison["extra_jd_candidates"])
     keyword = keyword_match_score(jd_skills, resume_skills)
     semantic = semantic_similarity_score(resume_text, job_description, embedder)
     structure, structure_breakdown = structure_quality_score(sections_found, profile, date_ranges, resume_text)
@@ -171,8 +171,10 @@ def analyze_resume(
         score_breakdown=component_scores,
         matched_keywords=matched,
         missing_keywords=missing,
+        other_terms=other_terms,
         sections_found=sections_found,
         sections_missing=sections_missing,
+        warnings=date_section_warnings(resume_text, date_ranges),
         suggestions=[],
         candidate_profile=asdict(profile),
         experience_months_estimate=estimate_experience_months(date_ranges),

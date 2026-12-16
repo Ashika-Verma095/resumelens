@@ -39,6 +39,11 @@ def detect_sections(text: str) -> dict[str, str]:
 
     for line in text.splitlines():
         heading, inline_content = _detect_heading(line)
+        # "Languages" inside a Skills block is commonly a programming-language category.
+        # Keep it with technical skills; standalone Languages headings remain separate.
+        if heading == "languages" and current_section == "skills":
+            section_lines.append(line)
+            continue
         if heading is None:
             (preamble if current_section is None else section_lines).append(line)
             continue

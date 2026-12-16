@@ -1,6 +1,7 @@
 """Conservative extraction of identity and contact fields from resume text."""
 
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 import re
 from urllib.parse import urlparse
 
@@ -19,6 +20,7 @@ _URL = re.compile(
     re.I,
 )
 _POSTCODE = re.compile(r"\b\d{5,6}\b")
+COMMON_EMAIL_DOMAINS = ("gmail.com", "yahoo.com", "outlook.com", "hotmail.com", "icloud.com")
 
 
 @dataclass
@@ -28,12 +30,13 @@ class CandidateProfile:
     name: str | None = None
     designation: str | None = None
     email: str | None = None
+    email_confidence: str | None = None
     phone: str | None = None
     address: str | None = None
     links: dict[str, str] = field(default_factory=dict)
 
 
-def extract_profile(text: str) -> CandidateProfile:
+def extract_profile(text: str, email_from_ocr: bool = False) -> CandidateProfile:
     """Extract likely profile details from the document's opening contact block."""
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     block = _top_block(lines)
@@ -44,7 +47,9 @@ def extract_profile(text: str) -> CandidateProfile:
         if profile.email is None:
             email_match = _EMAIL.search(line)
             if email_match:
-                profile.email = _normalize_email(email_match.group())
+                # Preserve the detected string; confidence may flag it but never repairs it.
+                profile.email = email_match.group()
+                profile.email_confidence = _email_confidence(profile.email, email_from_ocr)
         if profile.phone is None:
             phone_match = _PHONE_CANDIDATE.search(line)
             if phone_match:
@@ -136,6 +141,29 @@ def _normalize_email(raw: str) -> str:
     """Remove OCR whitespace around email punctuation without guessing characters."""
     value = re.sub(r"\s*@\s*", "@", raw.strip())
     return re.sub(r"\s*\.\s*", ".", value)
+
+
+def _email_confidence(raw: str, email_from_ocr: bool) -> str:
+    """Flag provider near-misses or unusual OCR strings without modifying the address."""
+    if "@" not in raw:
+        return "low"
+    domain = re.sub(r"\s+", "", raw.rsplit("@", 1)[1]).casefold()
+    if any(0 < _difflib_edit_distance(domain, provider) <= 2 for provider in COMMON_EMAIL_DOMAINS):
+        return "low"
+    unusual_character = any(character.isspace() or character in "|{}![]\\" for character in raw)
+    if email_from_ocr and (unusual_character or re.search(r"\d", domain)):
+        return "low"
+    return "high"
+
+
+def _difflib_edit_distance(left: str, right: str) -> int:
+    """Estimate small domain edit distance from standard-library difflib opcodes."""
+    matcher = SequenceMatcher(None, left, right, autojunk=False)
+    return sum(
+        max(i2 - i1, j2 - j1)
+        for tag, i1, i2, j1, j2 in matcher.get_opcodes()
+        if tag != "equal"
+    )
 
 
 def _normalize_phone(raw: str) -> str:

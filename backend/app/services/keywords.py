@@ -14,6 +14,9 @@ SKILLS_PATH = Path(__file__).resolve().parents[1] / "data" / "skills.json"
 GENERIC_CANDIDATE_WORDS = {
     "team", "company", "experience", "candidate", "resume", "job", "role",
     "work", "skill", "skills", "responsibility", "responsibilities", "business",
+    "strong", "knowledge", "advantage", "application", "applications",
+    "service", "services", "frontend", "front-end", "developer", "developers",
+    "engineer", "engineers", "software", "automated", "unit",
 }
 GENERIC_SKILL_ITEMS = {"team", "work", "good", "responsible", "responsibilities", "experience"}
 _SKILL_ITEM_SPLIT = re.compile(r"[,;|\n•●▪◦‣]+|\s+/\s+")
@@ -154,6 +157,8 @@ def extract_skill_candidates(text: str) -> list[str]:
 
     for chunk in nlp(text).noun_chunks:
         tokens = [token for token in chunk if not token.is_punct and not token.is_space]
+        while tokens and tokens[0].pos_ in {"DET", "PRON"}:
+            tokens.pop(0)
         words = [token for token in tokens if token.is_alpha or token.like_num]
         if not words or len(words) > 3:
             continue
@@ -162,7 +167,8 @@ def extract_skill_candidates(text: str) -> list[str]:
         if all(token.is_stop for token in words):
             continue
 
-        candidate = " ".join(chunk.text.casefold().split())
+        candidate_start = tokens[0].idx - chunk.start_char
+        candidate = " ".join(chunk.text[candidate_start:].casefold().split())
         if candidate in aliases or extract_skills(candidate):
             continue
         if candidate in seen or set(candidate.split()) & GENERIC_CANDIDATE_WORDS:

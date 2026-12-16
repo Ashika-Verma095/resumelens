@@ -186,9 +186,9 @@ Success response (200):
 
 Errors: 400 (bad file type / empty text / JD too short), 413 (file too large), 422 (validation), 500 (generic, no stack traces leaked). All errors return {"error": "message"}.
 
-Additive response fields include `candidate_profile`, `experience_months_estimate`, `languages_found`, and `structure_breakdown`. During scoring work, `score_breakdown.keyword_match` may be null when no JD skills are detected; the overall score then renormalizes the remaining component weights. Suggestions are an empty list until Phase 4.
+Additive response fields include `candidate_profile`, `experience_months_estimate`, `languages_found`, `structure_breakdown`, `other_terms`, and `warnings`. The candidate profile includes `email_confidence` (`high`, `low`, or null when no email is found). `structure_breakdown.word_count` reports the extracted resume word count. During scoring work, `score_breakdown.keyword_match` may be null when no catalog-recognized JD skills are detected; the overall score then renormalizes the remaining component weights. Suggestions are an empty list until Phase 4.
 
-The response also includes the required candidate profile fields (`name`, `designation`, `email`, `phone`, `address`, and `links`) and returns an integer `structure_quality` component. `structure_breakdown` lists each point contribution used to calculate that component. `suggestions` remains an empty array until Phase 4.
+The response also includes the required candidate profile fields (`name`, `designation`, `email`, `phone`, `address`, and `links`) and returns an integer `structure_quality` component. `structure_breakdown` lists each point contribution and the `word_count` used by the length rule. `other_terms` contains up to 15 unmatched noun-phrase candidates and does not affect scoring. `warnings` contains generic messages only, without resume text or personal information. `email_confidence` reports `high` or `low` without rewriting the extracted email. `suggestions` remains an empty array until Phase 4.
 
 \\
 
@@ -196,11 +196,11 @@ The response also includes the required candidate profile fields (`name`, `desig
 
 \## 6. Scoring logic (deterministic and explainable)
 
-\- keyword\_match (40%): matched JD skills / total JD skills x 100. JD skills come from skills.json matching plus spaCy noun-phrase filtering.
+\- keyword\_match (40%): matched canonical catalog JD skills / total canonical catalog JD skills x 100. Unmatched spaCy noun phrases are returned separately in `other_terms` and do not affect this score.
 
 \- semantic\_similarity (40%): cosine similarity of resume vs JD embeddings, rescaled to 0-100.
 
-\- structure\_quality (20%): checks for presence of key sections, contact info (email/phone), reasonable length (1-2 pages), and bullet usage.
+\- structure\_quality (20%): checks for presence of key sections, contact info (email/phone), reasonable length (1-2 pages), and bullet usage. `structure_breakdown.word_count` reports the extracted text word count used by the length rule.
 
 \- overall\_score = weighted sum, rounded to int.
 

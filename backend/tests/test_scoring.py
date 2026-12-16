@@ -48,13 +48,17 @@ def test_structure_points_cover_each_rule() -> None:
     assert score == 100
     assert set(breakdown) == {
         "summary", "skills", "experience", "education", "projects", "contact",
-        "experience_dates", "bullets", "reasonable_length", "name",
+        "experience_dates", "bullets", "reasonable_length", "name", "word_count",
     }
     for key in breakdown:
         reduced_profile = SimpleNamespace(name=None, email=None, phone=None)
         reduced_score, reduced = structure_quality_score([], reduced_profile, [], "short text")
         assert reduced_score == 0
-        assert reduced[key] == 0
+        if key == "word_count":
+            assert reduced[key] == 2
+        else:
+            assert reduced[key] == 0
+    assert breakdown["word_count"] == len(text.split())
 
 
 def test_structure_rejects_invalid_experience_period() -> None:

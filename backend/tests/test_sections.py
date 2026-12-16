@@ -123,6 +123,17 @@ def test_languages_are_optional_and_unknown_caps_heading_starts_other() -> None:
     assert "languages" not in found
 
 
+def test_languages_category_inside_skills_stays_with_technical_skills() -> None:
+    sections = detect_sections(
+        "SKILLS\nLanguages\nPython, Java\nTools\nGit, Docker\n"
+        "CERTIFICATIONS\nCloud Certificate\nLANGUAGES\nEnglish, Mandarin"
+    )
+
+    assert "Python, Java" in sections["skills"]
+    assert "Git, Docker" in sections["skills"]
+    assert sections["languages"] == "English, Mandarin"
+
+
 @pytest.mark.parametrize(
     ("heading", "canonical"),
     [

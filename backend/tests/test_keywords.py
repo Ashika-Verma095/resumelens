@@ -72,6 +72,19 @@ def test_candidate_extraction_filters_generic_and_stopword_phrases() -> None:
     assert not any({"team", "company", "experience"} & set(candidate.split()) for candidate in candidates)
 
 
+def test_candidate_extraction_drops_generic_resume_phrases() -> None:
+    candidates = extract_skill_candidates(
+        "Strong knowledge is an advantage for applications and a software engineer role. "
+        "The person may support third-party APIs and backend services."
+    )
+    candidate_text = " ".join(candidates)
+    assert "strong knowledge" not in candidate_text
+    assert "advantage" not in candidate_text
+    assert "applications" not in candidate_text
+    assert "software engineer" not in candidate_text
+    assert "backend services" not in candidate_text
+
+
 def test_skills_section_splits_categories_and_preserves_unknown_casing() -> None:
     items = extract_skills_from_section(
         "Languages: Python, Java\nTools: Git | Docker\n- Unreal Engine\nCommunication; Good; Python"
@@ -101,3 +114,13 @@ def test_compare_excludes_spoken_languages_from_technical_skill_results() -> Non
 
     assert result["resume_skills"] == ["python"]
     assert result["missing"] == ["java"]
+
+
+def test_programming_languages_under_skills_remain_technical_skills() -> None:
+    result = compare_skills(
+        "SKILLS\nLanguages\nPython, Java\nCERTIFICATIONS\nCloud Certificate\nLANGUAGES\nEnglish, Mandarin",
+        "Python and Java required.",
+    )
+
+    assert result["resume_skills"] == ["python", "java"]
+    assert result["matched"] == ["python", "java"]

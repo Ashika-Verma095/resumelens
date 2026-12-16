@@ -75,9 +75,15 @@ def test_analyze_docx_response_matches_schema_and_exposes_additive_fields() -> N
     assert validated.suggestions == []
     assert set(payload) == {
         "overall_score", "score_breakdown", "matched_keywords", "missing_keywords",
-        "sections_found", "sections_missing", "suggestions", "candidate_profile",
-        "experience_months_estimate", "languages_found", "structure_breakdown",
+        "other_terms", "sections_found", "sections_missing", "warnings", "suggestions",
+        "candidate_profile", "experience_months_estimate", "languages_found", "structure_breakdown",
     }
+    assert set(payload["matched_keywords"] + payload["missing_keywords"]) <= {
+        "python", "fastapi", "sql", "rest api", "docker", "aws", "javascript",
+        "django", "postgresql", "git", "github", "pytest", "communication",
+    }
+    assert "word_count" in payload["structure_breakdown"]
+    assert payload["structure_breakdown"]["word_count"] > 0
 
 
 def test_analyze_accepts_pdf() -> None:
@@ -131,6 +137,49 @@ def test_too_long_jd_returns_400_error_shape() -> None:
     )
     assert response.status_code == 400
     assert set(response.json()) == {"error"}
+
+
+def test_unmatched_noun_chunks_are_separate_and_do_not_affect_keyword_score() -> None:
+    jd = (
+        "The ideal applicant should understand paper folding, maintain purple ceramic tiles, "
+        "sort unusual letters, and organize quiet rooms. " * 2
+    )
+    response = _client().post(
+        "/api/analyze", files={"resume_file": ("resume.docx", _docx())},
+        data={"job_description": jd},
+    )
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["score_breakdown"]["keyword_match"] is None
+    assert payload["matched_keywords"] == []
+    assert payload["missing_keywords"] == []
+    assert payload["other_terms"]
+
+
+def test_endpoint_warning_is_generic_when_job_date_is_outside_experience_section() -> None:
+    output = BytesIO()
+    document = Document()
+    for line in [
+        "Synthetic Candidate", "candidate@example.test", "SKILLS", "Python",
+        "Backend Engineer | Example Organization", "April 2023 - Present",
+        "Built reliable services with Python and SQL.",
+    ]:
+        document.add_paragraph(line)
+    document.save(output)
+    jd = "Python engineer role requiring reliable systems and clear collaboration. " * 2
+    response = _client().post(
+        "/api/analyze", files={"resume_file": ("synthetic.docx", output.getvalue())},
+        data={"job_description": jd},
+    )
+
+    assert response.status_code == 200, response.text
+    warning = response.json()["warnings"]
+    assert warning == [
+        "1 date range found outside experience; section attribution may be unreliable."
+    ]
+    assert "Synthetic Candidate" not in warning[0]
+    assert "candidate@example.test" not in warning[0]
+    assert "Example Organization" not in warning[0]
 
 
 def test_routes_removed_after_analyze_pipeline_replaced_them() -> None:

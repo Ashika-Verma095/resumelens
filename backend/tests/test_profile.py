@@ -20,6 +20,7 @@ Builds reliable software systems for customers.
     assert profile.name == "Taylor Morgan"
     assert profile.designation == "Software Engineer"
     assert profile.email == "taylor@example.com"
+    assert profile.email_confidence == "high"
     assert profile.phone == "+919876543210"
     assert profile.address == "Pune, Maharashtra"
     assert profile.links == {"linkedin": "https://linkedin.com/in/taylor"}
@@ -46,13 +47,39 @@ def test_name_like_line_inside_experience_is_not_a_candidate() -> None:
     assert profile.name is None
 
 
-def test_profile_normalizes_unambiguous_ocr_spacing_and_digit_confusions() -> None:
+def test_profile_preserves_email_and_normalizes_phone_without_ocr_provenance() -> None:
     profile = extract_profile(
         "Avery Quinn\nProduct Analyst\navery @ example . org\n+91 98O65 43I21\nSUMMARY\nBuilds reliable analytics."
     )
 
-    assert profile.email == "avery@example.org"
+    assert profile.email == "avery @ example . org"
+    assert profile.email_confidence == "high"
     assert profile.phone == "+919806543121"
+
+
+def test_email_confidence_flags_provider_near_miss_without_rewriting() -> None:
+    profile = extract_profile("Taylor Morgan\ntaylor@lgmail.com\nSUMMARY\nBuilds reliable systems.")
+
+    assert profile.email == "taylor@lgmail.com"
+    assert profile.email_confidence == "low"
+
+
+def test_unrelated_company_domain_is_high_confidence() -> None:
+    profile = extract_profile("Taylor Morgan\ntaylor@engineering-company.example\nSUMMARY\nBuilds reliable systems.")
+
+    assert profile.email == "taylor@engineering-company.example"
+    assert profile.email_confidence == "high"
+
+
+def test_ocr_provenance_flags_unusual_domain_pattern_and_preserves_value() -> None:
+    raw_email = "taylor@exa1ple.org"
+    profile = extract_profile(
+        f"Taylor Morgan\n{raw_email}\nSUMMARY\nBuilds reliable systems.",
+        email_from_ocr=True,
+    )
+
+    assert profile.email == raw_email
+    assert profile.email_confidence == "low"
 
 
 def test_profile_detects_bare_social_links_without_treating_email_as_a_link() -> None:
