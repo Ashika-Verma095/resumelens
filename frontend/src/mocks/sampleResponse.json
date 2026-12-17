@@ -1,0 +1,64 @@
+{
+  "overall_score": 90,
+  "score_breakdown": {
+    "keyword_match": 75,
+    "semantic_similarity": 100,
+    "structure_quality": 100
+  },
+  "matched_keywords": [
+    "python",
+    "fastapi",
+    "sql"
+  ],
+  "missing_keywords": [
+    "docker"
+  ],
+  "other_terms": [],
+  "sections_found": [
+    "summary",
+    "skills",
+    "experience",
+    "education",
+    "projects"
+  ],
+  "sections_missing": [],
+  "warnings": [],
+  "suggestions": [
+    {
+      "priority": "high",
+      "category": "keywords",
+      "text": "If you have experience with docker, add it to your skills or experience section with a concrete example.",
+      "source": "rule"
+    },
+    {
+      "priority": "high",
+      "category": "keywords",
+      "text": "If Docker is part of your background, describe the purpose it served in a project or role.",
+      "source": "llm"
+    }
+  ],
+  "candidate_profile": {
+    "name": "Taylor Example",
+    "designation": "Software Engineer",
+    "email": "taylor@example.test",
+    "email_confidence": "high",
+    "phone": "+15550102222",
+    "address": null,
+    "links": {}
+  },
+  "experience_months_estimate": 71,
+  "languages_found": [],
+  "structure_breakdown": {
+    "summary": 8,
+    "skills": 8,
+    "experience": 8,
+    "education": 8,
+    "projects": 8,
+    "contact": 15,
+    "experience_dates": 15,
+    "bullets": 10,
+    "reasonable_length": 10,
+    "name": 10,
+    "word_count": 541
+  }
+}

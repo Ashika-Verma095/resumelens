@@ -46,7 +46,7 @@ class AnalyzeResponse(BaseModel):
     sections_found: list[str]
     sections_missing: list[str]
     warnings: list[str] = Field(default_factory=list)
-    suggestions: list[Suggestion] = Field(default_factory=list)
+    suggestions: list[Suggestion] = Field(default_factory=list, max_length=8)
     candidate_profile: CandidateProfileResponse
     experience_months_estimate: int | None
     languages_found: list[str]

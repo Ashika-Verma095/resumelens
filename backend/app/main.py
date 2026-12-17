@@ -1,7 +1,11 @@
-"""FastAPI application entry point and stateless resume analysis endpoint."""
+"""FastAPI application with bounded, stateless resume analysis."""
 
+import asyncio
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict
 import logging
+import math
+import uuid
 
 from fastapi import Depends, FastAPI, File, Form, UploadFile
 from fastapi.exceptions import RequestValidationError
@@ -13,27 +17,41 @@ from starlette.formparsers import MultiPartParser
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.config import settings
+from app.limiting import ConcurrencyGate, RateLimiter, resolve_client_ip
 from app.schemas import AnalyzeResponse
 from app.services.dates import date_section_warnings, estimate_experience_months, extract_date_ranges
 from app.services.embeddings import Embedder, SentenceTransformerEmbedder
-from app.services.keywords import (
-    compare_skills, extract_skills_from_section,
-)
+from app.services.keywords import compare_skills, extract_skills_from_section
 from app.services.parser import (
-    CorruptFileError, EmptyTextError, FileTooLargeError,
-    UnsupportedFileTypeError, extract_text_with_source,
+    CorruptFileError,
+    EmptyTextError,
+    FileTooLargeError,
+    UnsupportedFileTypeError,
+    extract_text_with_source,
 )
 from app.services.profile import extract_profile
 from app.services.scoring import (
-    calculate_overall_score, keyword_match_score, semantic_similarity_score,
+    calculate_overall_score,
+    keyword_match_score,
+    semantic_similarity_score,
     structure_quality_score,
 )
 from app.services.sections import detect_sections, extract_languages, get_section_status
 from app.services.suggestions import LLMClient, configured_gemini_client, get_suggestions
 
 logger = logging.getLogger(__name__)
-app = FastAPI(title="ResumeLens API")
+MAX_MULTIPART_OVERHEAD_BYTES = 128 * 1024
+MAX_REQUEST_BODY_BYTES = settings.max_file_size_bytes + MAX_MULTIPART_OVERHEAD_BYTES
+RETRY_AFTER_BUSY_SECONDS = 2
+
+# Keep multipart uploads in memory; the request middleware independently caps total bytes.
 MultiPartParser.spool_max_size = float("inf")
+_rate_limiter = RateLimiter(settings.rate_limit_per_minute, settings.rate_limit_per_day)
+_analysis_gate = ConcurrencyGate(settings.max_concurrent_analyses)
+_analysis_executor = ThreadPoolExecutor(
+    max_workers=settings.max_concurrent_analyses,
+    thread_name_prefix="resumelens-analysis",
+)
 
 
 class InMemoryUploadMiddleware:
@@ -45,7 +63,7 @@ class InMemoryUploadMiddleware:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         """Replay a bounded request from memory or return HTTP 413."""
-        if scope["type"] != "http" or scope.get("path") != "/api/analyze":
+        if scope["type"] != "http" or scope.get("path") != "/api/analyze" or scope.get("method") != "POST":
             await self.application(scope, receive, send)
             return
         messages: list[Message] = []
@@ -58,7 +76,8 @@ class InMemoryUploadMiddleware:
             size += len(message.get("body", b""))
             if size > self.max_body_bytes:
                 await JSONResponse(
-                    status_code=413, content={"error": "Request exceeds the maximum upload size."}
+                    status_code=413,
+                    content={"error": "Request exceeds the maximum upload size."},
                 )(scope, receive, send)
                 return
             messages.append(message)
@@ -77,14 +96,115 @@ class InMemoryUploadMiddleware:
         await self.application(scope, replay, send)
 
 
-app.add_middleware(InMemoryUploadMiddleware, max_body_bytes=settings.max_file_size_bytes + 64 * 1024)
+class RequestSecurityMiddleware:
+    """Assign request IDs, apply security headers, and reject excess requests early."""
+
+    def __init__(self, application: ASGIApp) -> None:
+        self.application = application
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """Add a request ID and apply route-specific early limits."""
+        if scope["type"] != "http":
+            await self.application(scope, receive, send)
+            return
+
+        request_id = uuid.uuid4().hex
+        scope["resumelens.request_id"] = request_id
+        headers = {key.lower(): value for key, value in scope.get("headers", [])}
+        is_analyze_post = scope.get("path") == "/api/analyze" and scope.get("method") == "POST"
+
+        if is_analyze_post:
+            raw_length = headers.get(b"content-length")
+            if raw_length is not None:
+                try:
+                    content_length = int(raw_length)
+                except ValueError:
+                    await self._respond(
+                        scope, receive, send, request_id, 400,
+                        {"error": "Invalid Content-Length header."},
+                    )
+                    return
+                if content_length < 0 or content_length > MAX_REQUEST_BODY_BYTES:
+                    await self._respond(
+                        scope, receive, send, request_id, 413,
+                        {"error": "Request exceeds the maximum upload size."},
+                    )
+                    return
+
+            client = scope.get("client")
+            peer_ip = client[0] if client else None
+            forwarded_for = headers.get(b"x-forwarded-for", b"").decode("latin-1")
+            client_ip = resolve_client_ip(peer_ip, forwarded_for, settings.trusted_proxy_count)
+            allowed, retry_after = _rate_limiter.check(client_ip)
+            if not allowed:
+                await self._respond(
+                    scope, receive, send, request_id, 429,
+                    {"error": "Analysis rate limit exceeded. Try again later."},
+                    extra_headers=[(b"retry-after", str(retry_after).encode("ascii"))],
+                )
+                return
+
+        async def send_with_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                response_headers = list(message.get("headers", []))
+                response_headers.extend([
+                    (b"x-content-type-options", b"nosniff"),
+                    (b"referrer-policy", b"no-referrer"),
+                    (b"x-request-id", request_id.encode("ascii")),
+                ])
+                if scope.get("path") == "/api/analyze":
+                    response_headers.append((b"cache-control", b"no-store"))
+                message = {**message, "headers": response_headers}
+            await send(message)
+
+        await self.application(scope, receive, send_with_headers)
+
+    @staticmethod
+    async def _respond(
+        scope: Scope,
+        receive: Receive,
+        send: Send,
+        request_id: str,
+        status_code: int,
+        content: dict[str, str],
+        extra_headers: list[tuple[bytes, bytes]] | None = None,
+    ) -> None:
+        """Return a protected early response with the normal JSON error shape."""
+        response_headers = [
+            (b"cache-control", b"no-store"),
+            (b"x-content-type-options", b"nosniff"),
+            (b"referrer-policy", b"no-referrer"),
+            (b"x-request-id", request_id.encode("ascii")),
+        ]
+        response_headers.extend(extra_headers or [])
+        request_headers = {key.lower(): value for key, value in scope.get("headers", [])}
+        origin = request_headers.get(b"origin")
+        if origin in {allowed.encode("latin-1") for allowed in settings.allowed_origins}:
+            response_headers.extend([
+                (b"access-control-allow-origin", origin),
+                (b"vary", b"Origin"),
+            ])
+        header_map = {key.decode("ascii"): value.decode("ascii") for key, value in response_headers}
+        await JSONResponse(status_code=status_code, content=content, headers=header_map)(
+            scope, receive, send
+        )
+
+
+app = FastAPI(
+    title="ResumeLens API",
+    docs_url="/docs" if settings.enable_docs else None,
+    redoc_url="/redoc" if settings.enable_docs else None,
+    openapi_url="/openapi.json" if settings.enable_docs else None,
+)
+app.add_middleware(InMemoryUploadMiddleware, max_body_bytes=MAX_REQUEST_BODY_BYTES)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=list(settings.allowed_origins),
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type"],
 )
+app.add_middleware(RequestSecurityMiddleware)
 
 
 def get_embedder() -> Embedder:
@@ -97,37 +217,60 @@ def get_llm_client() -> LLMClient | None:
     return configured_gemini_client()
 
 
+def _request_id(request: Request) -> str:
+    """Return the ID assigned by the outer request middleware."""
+    return str(request.scope.get("resumelens.request_id", "unknown"))
+
+
+def _log_request_error(request: Request, error: Exception, level: int = logging.WARNING) -> None:
+    """Log only request ID and exception type, never an untrusted error message."""
+    logger.log(
+        level,
+        "Request handled request_id=%s error_type=%s",
+        _request_id(request),
+        type(error).__name__,
+    )
+
+
 @app.exception_handler(UnsupportedFileTypeError)
 @app.exception_handler(EmptyTextError)
 @app.exception_handler(CorruptFileError)
 async def bad_upload_handler(request: Request, error: Exception) -> JSONResponse:
     """Return invalid or unreadable uploads using the common error shape."""
+    _log_request_error(request, error)
     return JSONResponse(status_code=400, content={"error": str(error)})
 
 
 @app.exception_handler(FileTooLargeError)
 async def oversized_upload_handler(request: Request, error: FileTooLargeError) -> JSONResponse:
     """Return oversized files as HTTP 413."""
+    _log_request_error(request, error)
     return JSONResponse(status_code=413, content={"error": str(error)})
 
 
 @app.exception_handler(RequestValidationError)
 async def validation_error_handler(request: Request, error: RequestValidationError) -> JSONResponse:
-    """Normalize FastAPI validation errors."""
+    """Normalize FastAPI validation errors without logging submitted values."""
+    _log_request_error(request, error)
     return JSONResponse(status_code=422, content={"error": "Invalid request."})
 
 
 @app.exception_handler(HTTPException)
 async def http_error_handler(request: Request, error: HTTPException) -> JSONResponse:
-    """Normalize explicit HTTP errors."""
+    """Normalize explicit HTTP errors and keep details out of logs."""
+    _log_request_error(request, error)
     detail = error.detail if isinstance(error.detail, str) else "Request failed."
-    return JSONResponse(status_code=error.status_code, content={"error": detail})
+    return JSONResponse(
+        status_code=error.status_code,
+        content={"error": detail},
+        headers=error.headers,
+    )
 
 
 @app.exception_handler(Exception)
 async def unexpected_error_handler(request: Request, error: Exception) -> JSONResponse:
-    """Log details server-side and keep internal errors out of API responses."""
-    logger.exception("Unhandled request error", exc_info=error)
+    """Log only sanitized metadata and keep internal errors out of API responses."""
+    _log_request_error(request, error, logging.ERROR)
     return JSONResponse(status_code=500, content={"error": "Internal server error."})
 
 
@@ -138,17 +281,68 @@ def health() -> dict[str, str]:
 
 
 @app.post("/api/analyze", response_model=AnalyzeResponse)
-def analyze_resume(
+async def analyze_resume(
+    request: Request,
     resume_file: UploadFile = File(...),
     job_description: str = Form(...),
     embedder: Embedder = Depends(get_embedder),
     llm_client: LLMClient | None = Depends(get_llm_client),
 ) -> AnalyzeResponse:
-    """Analyze an in-memory resume; FastAPI runs this sync route in its worker pool."""
+    """Analyze in a bounded worker; a timeout response never frees a busy slot early."""
     if not 100 <= len(job_description) <= 10_000:
         raise HTTPException(status_code=400, detail="Job description must be 100 to 10,000 characters.")
-    content = resume_file.file.read(settings.max_file_size_bytes + 1)
-    resume_text, extraction_source = extract_text_with_source(content, resume_file.filename or "")
+    if not _analysis_gate.try_acquire():
+        raise HTTPException(
+            status_code=503,
+            detail="Analysis capacity is busy. Try again shortly.",
+            headers={"Retry-After": str(RETRY_AFTER_BUSY_SECONDS)},
+        )
+
+    try:
+        content = await resume_file.read(settings.max_file_size_bytes + 1)
+        if len(content) > settings.max_file_size_bytes:
+            raise FileTooLargeError(
+                f"File exceeds the maximum size of {settings.max_file_size_mb} MB."
+            )
+        worker = _analysis_executor.submit(
+            _analyze_bytes,
+            content,
+            resume_file.filename or "",
+            job_description,
+            embedder,
+            llm_client,
+            _request_id(request),
+        )
+    except Exception:
+        _analysis_gate.release()
+        raise
+
+    # The concurrent future callback runs when CPU work actually ends, including after timeout.
+    worker.add_done_callback(_release_analysis_slot)
+    try:
+        return await asyncio.wait_for(
+            asyncio.wrap_future(worker),
+            timeout=settings.analyze_timeout_seconds,
+        )
+    except asyncio.TimeoutError as error:
+        raise HTTPException(status_code=504, detail="Analysis timed out. Please retry.") from error
+
+
+def _release_analysis_slot(_worker: Future[AnalyzeResponse]) -> None:
+    """Release capacity only after the worker has truly stopped consuming resources."""
+    _analysis_gate.release()
+
+
+def _analyze_bytes(
+    content: bytes,
+    filename: str,
+    job_description: str,
+    embedder: Embedder,
+    llm_client: LLMClient | None,
+    request_id: str,
+) -> AnalyzeResponse:
+    """Run the existing extraction and scoring pipeline on in-memory input bytes."""
+    resume_text, extraction_source = extract_text_with_source(content, filename)
     sections = detect_sections(resume_text)
     sections_found, sections_missing = get_section_status(sections)
     profile = extract_profile(resume_text, email_from_ocr=extraction_source == "ocr")
@@ -166,7 +360,9 @@ def analyze_resume(
     other_terms = list(comparison["extra_jd_candidates"])
     keyword = keyword_match_score(jd_skills, resume_skills)
     semantic = semantic_similarity_score(resume_text, job_description, embedder)
-    structure, structure_breakdown = structure_quality_score(sections_found, profile, date_ranges, resume_text)
+    structure, structure_breakdown = structure_quality_score(
+        sections_found, profile, date_ranges, resume_text
+    )
     overall, component_scores = calculate_overall_score(keyword, semantic, structure)
 
     resume_match_set = {skill.casefold() for skill in resume_skills}
@@ -186,8 +382,12 @@ def analyze_resume(
         "overall_score": overall,
         "resume_sections": sections,
     }
-    # This synchronous endpoint is run by FastAPI in its worker pool, including HTTP I/O.
-    suggestions = get_suggestions(analysis_data, llm_client, enabled=settings.enable_llm)
+    suggestions = get_suggestions(
+        analysis_data,
+        llm_client,
+        enabled=settings.enable_llm,
+        request_id=request_id,
+    )
     return AnalyzeResponse(
         overall_score=overall,
         score_breakdown=component_scores,

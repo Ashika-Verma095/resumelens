@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import json
 import logging
+import math
 import re
+import time
 from typing import Any, Protocol
 
 import httpx
@@ -20,6 +24,16 @@ logger = logging.getLogger(__name__)
 
 MAX_SUGGESTIONS = 8
 MAX_LLM_RESUME_CHARS = 6000
+MAX_GEMINI_ATTEMPTS = 3
+MAX_GEMINI_TOTAL_TIMEOUT_SECONDS = 30.0
+BASE_RETRY_DELAY_SECONDS = 0.25
+MAX_RETRY_AFTER_SECONDS = 2.0
+RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+_RETRYABLE_NETWORK_ERRORS = (
+    httpx.TimeoutException,
+    httpx.NetworkError,
+    httpx.RemoteProtocolError,
+)
 _PRIORITY_ORDER = {"high": 0, "medium": 1, "low": 2}
 _EMAIL_RE = re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.I)
 _PHONE_RE = re.compile(r"(?<!\w)\+?\d[\d\s().-]{7,}\d(?!\w)")
@@ -34,16 +48,67 @@ class LLMClient(Protocol):
         """Return validated suggestions for a minimized analysis payload."""
 
 
+class GeminiRequestError(RuntimeError):
+    """Safe provider failure metadata without the response body or request content."""
+
+    def __init__(self, attempts: int, status_code: int | None, provider_code: str) -> None:
+        self.attempts = attempts
+        self.status_code = status_code
+        self.provider_code = provider_code
+        status = f"HTTP {status_code}" if status_code is not None else "network error"
+        super().__init__(f"Gemini request failed after {attempts} attempt(s): {status} ({provider_code}).")
+
+
+def _safe_provider_code(response: httpx.Response) -> str:
+    """Extract only Google's short error status/code, never its potentially echoed message."""
+    try:
+        body = response.json()
+    except (ValueError, json.JSONDecodeError):
+        return "UNKNOWN_PROVIDER_ERROR"
+    error = body.get("error") if isinstance(body, dict) else None
+    if not isinstance(error, dict):
+        return "UNKNOWN_PROVIDER_ERROR"
+    value = error.get("status") or error.get("code")
+    if not isinstance(value, (str, int)):
+        return "UNKNOWN_PROVIDER_ERROR"
+    if isinstance(value, int):
+        return f"GOOGLE_{value}"
+    code = str(value).upper()
+    return code if re.fullmatch(r"[A-Z][A-Z0-9_]{0,39}", code) else "UNKNOWN_PROVIDER_ERROR"
+
+
+def _parse_retry_after(value: str | None) -> float | None:
+    """Parse delta-seconds or an HTTP date and cap it to a short bounded delay."""
+    if not value:
+        return None
+    try:
+        seconds = float(value.strip())
+    except ValueError:
+        try:
+            retry_time = parsedate_to_datetime(value)
+            if retry_time.tzinfo is None:
+                retry_time = retry_time.replace(tzinfo=timezone.utc)
+            seconds = (retry_time - datetime.now(timezone.utc)).total_seconds()
+        except (TypeError, ValueError, OverflowError):
+            return None
+    if not math.isfinite(seconds):
+        return None
+    if seconds < 0:
+        return None
+    return min(seconds, MAX_RETRY_AFTER_SECONDS)
+
+
 class GeminiClient:
-    """One-shot Gemini REST client using the existing httpx dependency."""
+    """Gemini REST client with bounded retries for temporary failures."""
 
     def __init__(self, api_key: str, model: str, timeout_seconds: float = 10.0) -> None:
         self._api_key = api_key
         self._model = model
-        self._timeout_seconds = timeout_seconds
+        safe_timeout = timeout_seconds if math.isfinite(timeout_seconds) else 10.0
+        self._timeout_seconds = min(MAX_GEMINI_TOTAL_TIMEOUT_SECONDS, max(0.1, safe_timeout))
 
     def generate_suggestions(self, payload: Mapping[str, Any]) -> list[Suggestion]:
-        """Call Gemini's stateless Interactions REST endpoint once and parse JSON."""
+        """Call the stateless endpoint with retries bounded by the configured timeout."""
         prompt = SUGGESTION_PROMPT_TEMPLATE.format(
             job_terms_json=_safe_json(
                 {key: payload.get(key, []) for key in ("matched_keywords", "missing_keywords")},
@@ -54,34 +119,79 @@ class GeminiClient:
             resume_sections_json=_safe_json(payload.get("resume_sections", {})),
         )
         endpoint = "https://generativelanguage.googleapis.com/v1beta/interactions"
-        response = httpx.post(
-            endpoint,
-            headers={"x-goog-api-key": self._api_key},
-            json={
-                "model": self._model,
-                "input": prompt,
-                "store": False,
-                "generation_config": {"max_output_tokens": 1800},
-                "response_format": {
-                    "type": "text",
-                    "mime_type": "application/json",
-                    "schema": _suggestion_json_schema(),
-                },
+        request_payload = {
+            "model": self._model,
+            "input": prompt,
+            "store": False,
+            "generation_config": {"max_output_tokens": 1800},
+            "response_format": {
+                "type": "text",
+                "mime_type": "application/json",
+                "schema": _suggestion_json_schema(),
             },
-            timeout=self._timeout_seconds,
-        )
-        response.raise_for_status()
-        data = response.json()
-        if data.get("status") not in (None, "completed"):
-            raise ValueError("Gemini interaction did not complete.")
-        text = "".join(
-            part.get("text", "")
-            for step in data.get("steps", [])
-            if step.get("type") == "model_output"
-            for part in step.get("content", [])
-            if part.get("type") == "text"
-        )
-        return validate_llm_suggestions(text, payload.get("missing_keywords", []))
+        }
+        headers = {"x-goog-api-key": self._api_key}
+        deadline = time.monotonic() + self._timeout_seconds
+        last_status: int | None = None
+        last_code = "TIME_BUDGET_EXHAUSTED"
+        attempts = 0
+
+        for attempt in range(1, MAX_GEMINI_ATTEMPTS + 1):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            attempts = attempt
+            try:
+                response = httpx.post(
+                    endpoint,
+                    headers=headers,
+                    json=request_payload,
+                    timeout=remaining,
+                )
+            except _RETRYABLE_NETWORK_ERRORS as error:
+                last_status = None
+                last_code = type(error).__name__
+                if attempt == MAX_GEMINI_ATTEMPTS:
+                    break
+                self._wait_before_retry(attempt, deadline)
+                continue
+
+            last_status = response.status_code
+            if not 200 <= response.status_code < 300:
+                last_code = _safe_provider_code(response)
+                if response.status_code not in RETRYABLE_STATUS_CODES:
+                    raise GeminiRequestError(attempt, response.status_code, last_code)
+                if attempt == MAX_GEMINI_ATTEMPTS:
+                    break
+                retry_after = response.headers.get("Retry-After")
+                self._wait_before_retry(attempt, deadline, retry_after)
+                continue
+
+            data = response.json()
+            if data.get("status") not in (None, "completed"):
+                raise ValueError("Gemini interaction did not complete.")
+            text = "".join(
+                part.get("text", "")
+                for step in data.get("steps", [])
+                if step.get("type") == "model_output"
+                for part in step.get("content", [])
+                if part.get("type") == "text"
+            )
+            return validate_llm_suggestions(text, payload.get("missing_keywords", []))
+
+        raise GeminiRequestError(attempts, last_status, last_code)
+
+    def _wait_before_retry(
+        self, attempt: int, deadline: float, retry_after: str | None = None,
+    ) -> None:
+        """Sleep for capped Retry-After or exponential backoff within the total budget."""
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        retry_delay = _parse_retry_after(retry_after)
+        backoff = BASE_RETRY_DELAY_SECONDS * (2 ** (attempt - 1))
+        delay = retry_delay if retry_delay is not None else backoff
+        time.sleep(min(delay, MAX_RETRY_AFTER_SECONDS, remaining))
 
 
 def _suggestion_json_schema() -> dict[str, Any]:
@@ -91,7 +201,6 @@ def _suggestion_json_schema() -> dict[str, Any]:
         "properties": {
             "suggestions": {
                 "type": "array",
-                "minItems": 5,
                 "maxItems": 8,
                 "items": {
                     "type": "object",
@@ -121,7 +230,6 @@ def build_rule_suggestions(analysis: Mapping[str, Any]) -> list[Suggestion]:
     suggestions.extend(_structure_suggestions(analysis))
     suggestions.extend(_warning_suggestions(analysis))
     suggestions.extend(_experience_suggestions(analysis))
-    suggestions.extend(_analysis_quality_suggestions(analysis))
     return _sort_and_dedupe(suggestions)[:MAX_SUGGESTIONS]
 
 
@@ -242,29 +350,6 @@ def _experience_suggestions(analysis: Mapping[str, Any]) -> list[Suggestion]:
     return []
 
 
-def _analysis_quality_suggestions(analysis: Mapping[str, Any]) -> list[Suggestion]:
-    """Offer broadly applicable but analysis-grounded ways to present existing evidence."""
-    result: list[Suggestion] = []
-    sections = {value.casefold() for value in _values(analysis, "sections_found")}
-    profile = _mapping(analysis.get("candidate_profile"))
-    score = _mapping(analysis.get("score_breakdown"))
-    if _values(analysis, "matched_keywords"):
-        result.append(_rule("low", "content", "Connect matched skills to accurate examples in your existing experience or project descriptions."))
-    if profile.get("email") or profile.get("phone"):
-        result.append(_rule("low", "formatting", "Keep contact details in a simple text header that can be selected and copied."))
-    if sections:
-        result.append(_rule("low", "formatting", "Use consistent, standard headings for the resume sections detected by the analyzer."))
-    if "skills" in sections:
-        result.append(_rule("low", "keywords", "Group related skills under clear labels to make the existing skills easier to scan."))
-    if "summary" in sections:
-        result.append(_rule("low", "content", "Keep the summary focused on strengths supported by the experience, skills, and project details below."))
-    if "experience" in sections:
-        result.append(_rule("low", "experience", "For relevant experience entries, state the context, action, and outcome where accurate."))
-    if score.get("keyword_match") is not None:
-        result.append(_rule("low", "keywords", "Keep important skills in context as well as in the skills list, using only claims you can support."))
-    return result
-
-
 def _rule(priority: str, category: str, text: str) -> Suggestion:
     """Construct a typed rule-sourced suggestion."""
     return Suggestion(priority=priority, category=category, text=text, source="rule")  # type: ignore[arg-type]
@@ -275,6 +360,7 @@ def get_suggestions(
     llm_client: LLMClient | None,
     *,
     enabled: bool | None = None,
+    request_id: str | None = None,
 ) -> list[Suggestion]:
     """Build rules first, then safely merge optional LLM output with fallback."""
     rules = build_rule_suggestions(analysis)
@@ -284,9 +370,18 @@ def get_suggestions(
     try:
         payload = build_llm_payload(analysis)
         llm_items = llm_client.generate_suggestions(payload)
+    except GeminiRequestError as error:
+        logger.warning(
+            "Gemini request failed request_id=%s attempts=%d status=%s provider_code=%s; using rule-based suggestions.",
+            request_id or "unassigned", error.attempts, error.status_code, error.provider_code,
+        )
+        return rules
     except Exception:
         # Deliberately omit exception details: provider errors can contain request data.
-        logger.warning("Gemini suggestion request failed; returning rule-based suggestions.")
+        logger.warning(
+            "Gemini suggestion request failed request_id=%s; returning rule-based suggestions.",
+            request_id or "unassigned",
+        )
         return rules
     high_priority_rules = [item for item in rules if item.priority == "high"]
     other_rules = [item for item in rules if item.priority != "high"]
@@ -363,9 +458,9 @@ def _redact_address_lines(text: str) -> str:
 def validate_llm_suggestions(raw_json: str, missing_keywords: Sequence[str]) -> list[Suggestion]:
     """Strictly validate provider JSON, sanitize display text, and enforce keyword scope."""
     parsed = json.loads(raw_json)
-    if isinstance(parsed, dict) and set(parsed) != {"suggestions"}:
+    if not isinstance(parsed, dict) or set(parsed) != {"suggestions"}:
         raise ValueError("Suggestion JSON contains unexpected fields.")
-    items = parsed.get("suggestions") if isinstance(parsed, dict) else parsed
+    items = parsed.get("suggestions")
     if not isinstance(items, list):
         raise ValueError("Suggestion JSON must contain a list.")
     allowed_missing = {str(item).casefold() for item in missing_keywords}
@@ -390,8 +485,8 @@ def validate_llm_suggestions(raw_json: str, missing_keywords: Sequence[str]) -> 
         except (ValidationError, TypeError, KeyError):
             continue
     valid = _sort_and_dedupe(valid)
-    if len(valid) < 5:
-        raise ValueError("Gemini did not return 5 to 8 valid suggestions.")
+    if items and not valid:
+        raise ValueError("Gemini did not return any valid suggestions.")
     return valid[:8]
 
 

@@ -11,6 +11,7 @@ from app.services.suggestions import _warning_suggestions
 from app.services import suggestions
 from app.services.suggestions import (
     GeminiClient,
+    GeminiRequestError,
     build_llm_payload,
     build_rule_suggestions,
     get_suggestions,
@@ -25,7 +26,6 @@ from app.services.suggestions import (
     _length_suggestions,
     _email_confidence_suggestions,
     _layout_warning_suggestions,
-    _analysis_quality_suggestions,
 )
 
 
@@ -132,7 +132,29 @@ def test_each_individual_rule_is_covered() -> None:
     assert _experience_suggestions(analysis)
     assert _email_confidence_suggestions(analysis)
     assert _layout_warning_suggestions(analysis)
-    assert _analysis_quality_suggestions(analysis)
+
+
+def test_strong_synthetic_resume_gets_no_filler_suggestions() -> None:
+    analysis = _analysis()
+    analysis.update({
+        "matched_keywords": ["python", "fastapi"], "missing_keywords": [],
+        "sections_found": ["summary", "skills", "experience", "education", "projects"],
+        "sections_missing": [], "warnings": [], "experience_months_estimate": 24,
+        "structure_breakdown": {"word_count": 500, "experience_dates": 1, "bullets": 5},
+    })
+    analysis["candidate_profile"].update({"name": "Synthetic Candidate", "email": "person@example.test", "phone": "+1 555 555 0100", "email_confidence": "high"})
+    assert build_rule_suggestions(analysis) == []
+
+
+def test_evergreen_filler_is_not_emitted_and_suggestions_remain_capped() -> None:
+    analysis = _analysis()
+    analysis["missing_keywords"] = ["docker", "aws", "fastapi", "sql"] * 4
+    items = build_rule_suggestions(analysis)
+    joined = " ".join(item.text.casefold() for item in items)
+    assert len(items) <= 8
+    assert "consistent, standard headings" not in joined
+    assert "keep contact details" not in joined
+    assert all(item.priority != "low" or item.category in {"structure", "experience"} for item in items)
 
 
 def test_rule_suggestions_are_deduplicated_sorted_and_capped() -> None:
@@ -224,27 +246,42 @@ def test_validate_model_items_strips_urls_markdown_and_drops_invalid_items() -> 
     assert all(item.source == "llm" for item in items)
 
 
-@pytest.mark.parametrize("bad_json", ["not json", "[]", '{"suggestions": []}'])
-def test_malformed_or_empty_model_output_is_treated_as_failure(bad_json: str) -> None:
+@pytest.mark.parametrize("bad_json", ["not json", "[]"])
+def test_malformed_model_output_is_treated_as_failure(bad_json: str) -> None:
     with pytest.raises((ValueError, json.JSONDecodeError)):
         validate_llm_suggestions(bad_json, ["docker"])
+
+
+def test_empty_model_suggestion_list_is_valid_under_zero_to_eight_contract() -> None:
+    assert validate_llm_suggestions('{"suggestions": []}', ["docker"]) == []
+
+
+def test_prompt_requests_only_supported_suggestions_without_filler() -> None:
+    from app.services.suggestion_prompt import SUGGESTION_PROMPT_TEMPLATE
+
+    assert "Return up to 8 suggestions." in SUGGESTION_PROMPT_TEMPLATE
+    assert "Return fewer rather than adding generic filler." in SUGGESTION_PROMPT_TEMPLATE
+    assert "Return 5 to 8 suggestions" not in SUGGESTION_PROMPT_TEMPLATE
 
 
 def test_model_items_are_capped_at_eight_and_invalid_scope_fails() -> None:
     assert len(validate_llm_suggestions(_model_json(10), ["docker"])) == 8
     bad = [{"priority": "low", "category": "content", "text": f"Add AWS as item {i}."} for i in range(5)]
     with pytest.raises(ValueError):
-        validate_llm_suggestions(json.dumps(bad), ["docker"])
+        validate_llm_suggestions(json.dumps({"suggestions": bad}), ["docker"])
 
 
 def test_model_text_is_clamped_to_schema_maximum() -> None:
     items = [{"priority": "low", "category": "content", "text": f"Add Docker context: {i} " + ("detail " * 80)} for i in range(5)]
-    validated = validate_llm_suggestions(json.dumps(items), ["docker"])
+    validated = validate_llm_suggestions(json.dumps({"suggestions": items}), ["docker"])
     assert all(len(item.text) <= 300 for item in validated)
 
 
-def test_gemini_client_uses_single_bounded_rest_request_and_delimited_prompt(monkeypatch) -> None:
+def test_gemini_client_preserves_rest_request_and_delimited_prompt(monkeypatch) -> None:
     class FakeResponse:
+        status_code = 200
+        headers = {}
+
         def raise_for_status(self):
             return None
 
@@ -265,7 +302,7 @@ def test_gemini_client_uses_single_bounded_rest_request_and_delimited_prompt(mon
     assert len(result) == 5
     assert captured["url"].endswith("/v1beta/interactions")
     assert captured["headers"] == {"x-goog-api-key": "test-secret"}
-    assert captured["timeout"] == 4.5
+    assert captured["timeout"] == pytest.approx(4.5)
     assert captured["json"]["model"] == "test-model"
     assert captured["json"]["store"] is False
     assert captured["json"]["response_format"]["mime_type"] == "application/json"
@@ -277,14 +314,185 @@ def test_gemini_client_uses_single_bounded_rest_request_and_delimited_prompt(mon
     assert "person@example.test" not in prompt
 
 
+def _gemini_http_response(status_code: int, retry_after: str | None = None) -> httpx.Response:
+    """Construct a mock Gemini REST response with safe provider status metadata."""
+    headers = {"Retry-After": retry_after} if retry_after is not None else {}
+    if 200 <= status_code < 300:
+        body = {"status": "completed", "steps": [{"type": "model_output", "content": [{"type": "text", "text": _model_json()}]}]}
+    else:
+        body = {"error": {"code": status_code, "status": "UNAVAILABLE", "message": "private resume data must not be surfaced"}}
+    return httpx.Response(status_code, headers=headers, json=body, request=httpx.Request("POST", "https://example.test"))
+
+
+def test_gemini_retries_503_then_succeeds(monkeypatch) -> None:
+    responses = [_gemini_http_response(503), _gemini_http_response(200)]
+    calls = []
+    sleeps = []
+
+    def fake_post(url, **kwargs):
+        calls.append((url, kwargs))
+        return responses.pop(0)
+
+    monkeypatch.setattr(suggestions.httpx, "post", fake_post)
+    monkeypatch.setattr(suggestions.time, "sleep", sleeps.append)
+    client = GeminiClient("test-secret", "test-model", 10)
+    result = client.generate_suggestions(build_llm_payload(_analysis()))
+    assert len(result) == 5
+    assert len(calls) == 2
+    assert sleeps == [0.25]
+    assert calls[0][0] == calls[1][0] == "https://generativelanguage.googleapis.com/v1beta/interactions"
+    assert calls[0][1]["headers"] == calls[1][1]["headers"] == {"x-goog-api-key": "test-secret"}
+    assert calls[0][1]["json"] == calls[1][1]["json"]
+
+
+@pytest.mark.parametrize("status_code", [500, 502, 504])
+def test_gemini_retries_each_other_transient_server_status(monkeypatch, status_code: int) -> None:
+    responses = [_gemini_http_response(status_code), _gemini_http_response(200)]
+    calls = []
+
+    def fake_post(url, **kwargs):
+        calls.append(url)
+        return responses.pop(0)
+
+    monkeypatch.setattr(suggestions.httpx, "post", fake_post)
+    monkeypatch.setattr(suggestions.time, "sleep", lambda _duration: None)
+    result = GeminiClient("key", "model", 10).generate_suggestions(build_llm_payload(_analysis()))
+    assert len(result) == 5
+    assert len(calls) == 2
+
+
+def test_gemini_stops_after_three_consecutive_503s_with_safe_error(monkeypatch) -> None:
+    calls = []
+    sleeps = []
+
+    def fake_post(url, **kwargs):
+        calls.append(url)
+        return _gemini_http_response(503)
+
+    monkeypatch.setattr(suggestions.httpx, "post", fake_post)
+    monkeypatch.setattr(suggestions.time, "sleep", sleeps.append)
+    client = GeminiClient("test-secret", "test-model", 10)
+    with pytest.raises(GeminiRequestError) as captured:
+        client.generate_suggestions(build_llm_payload(_analysis()))
+    error = captured.value
+    assert len(calls) == 3
+    assert sleeps == [0.25, 0.5]
+    assert error.attempts == 3
+    assert error.status_code == 503
+    assert error.provider_code == "UNAVAILABLE"
+    assert "private resume data" not in str(error)
+    assert "test-secret" not in str(error)
+
+
+def test_gemini_retries_429_and_respects_capped_retry_after(monkeypatch) -> None:
+    responses = [_gemini_http_response(429, "1.5"), _gemini_http_response(200)]
+    calls = []
+    sleeps = []
+
+    def fake_post(url, **kwargs):
+        calls.append(kwargs)
+        return responses.pop(0)
+
+    monkeypatch.setattr(suggestions.httpx, "post", fake_post)
+    monkeypatch.setattr(suggestions.time, "sleep", sleeps.append)
+    result = GeminiClient("key", "model", 10).generate_suggestions(build_llm_payload(_analysis()))
+    assert len(result) == 5
+    assert len(calls) == 2
+    assert sleeps == [1.5]
+
+
+@pytest.mark.parametrize("status_code", [400, 401, 403, 404])
+def test_gemini_does_not_retry_permanent_errors(monkeypatch, status_code: int) -> None:
+    calls = []
+
+    def fake_post(url, **kwargs):
+        calls.append(url)
+        return _gemini_http_response(status_code)
+
+    monkeypatch.setattr(suggestions.httpx, "post", fake_post)
+    with pytest.raises(GeminiRequestError) as captured:
+        GeminiClient("key", "model", 10).generate_suggestions(build_llm_payload(_analysis()))
+    assert len(calls) == 1
+    assert captured.value.attempts == 1
+    assert captured.value.status_code == status_code
+
+
+def test_gemini_retries_temporary_network_timeout(monkeypatch) -> None:
+    calls = []
+    sleeps = []
+
+    def fake_post(url, **kwargs):
+        calls.append(url)
+        if len(calls) == 1:
+            raise httpx.ReadTimeout("private resume data")
+        return _gemini_http_response(200)
+
+    monkeypatch.setattr(suggestions.httpx, "post", fake_post)
+    monkeypatch.setattr(suggestions.time, "sleep", sleeps.append)
+    result = GeminiClient("key", "model", 10).generate_suggestions(build_llm_payload(_analysis()))
+    assert len(result) == 5
+    assert len(calls) == 2
+    assert sleeps == [0.25]
+
+
+def test_retry_after_http_date_is_parsed_and_capped(monkeypatch) -> None:
+    from datetime import datetime, timedelta, timezone
+    from email.utils import format_datetime
+
+    future = datetime.now(timezone.utc) + timedelta(seconds=10)
+    parsed = suggestions._parse_retry_after(format_datetime(future))
+    assert parsed is not None
+    assert 0 <= parsed <= suggestions.MAX_RETRY_AFTER_SECONDS
+    assert suggestions._parse_retry_after("999") == suggestions.MAX_RETRY_AFTER_SECONDS
+    assert suggestions._parse_retry_after("NaN") is None
+
+
+def test_gemini_total_timeout_has_a_hard_configured_ceiling() -> None:
+    assert GeminiClient("key", "model", 9999)._timeout_seconds == suggestions.MAX_GEMINI_TOTAL_TIMEOUT_SECONDS
+    assert GeminiClient("key", "model", float("inf"))._timeout_seconds == 10
+
+
+def test_retry_sleep_and_attempts_respect_total_timeout_budget(monkeypatch) -> None:
+    now = [0.0]
+    calls = []
+    sleeps = []
+
+    def fake_monotonic():
+        return now[0]
+
+    def fake_sleep(duration):
+        sleeps.append(duration)
+        now[0] += duration
+
+    def fake_post(url, **kwargs):
+        calls.append(kwargs["timeout"])
+        now[0] += 0.4
+        return _gemini_http_response(503)
+
+    monkeypatch.setattr(suggestions.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(suggestions.time, "sleep", fake_sleep)
+    monkeypatch.setattr(suggestions.httpx, "post", fake_post)
+    with pytest.raises(GeminiRequestError) as captured:
+        GeminiClient("key", "model", 0.6).generate_suggestions(build_llm_payload(_analysis()))
+    assert calls == [pytest.approx(0.6)]
+    assert sleeps == [pytest.approx(0.2)]
+    assert now[0] == pytest.approx(0.6)
+    assert captured.value.attempts == 1
+
+
 def test_provider_http_failure_propagates_to_orchestrator_fallback(monkeypatch) -> None:
+    calls = []
+
     def fake_post(*args, **kwargs):
+        calls.append(args[0])
         request = httpx.Request("POST", "https://example.test")
         response = httpx.Response(503, request=request)
         return response
 
     monkeypatch.setattr(suggestions.httpx, "post", fake_post)
+    monkeypatch.setattr(suggestions.time, "sleep", lambda _duration: None)
     provider = GeminiClient("secret", "model", 1.0)
     result = get_suggestions(_analysis(), provider, enabled=True)
     assert result
+    assert len(calls) == 3
     assert all(item.source == "rule" for item in result)

@@ -1,0 +1,15 @@
+.git
+.venv
+**/.venv/
+**/venv/
+**/__pycache__/
+**/*.py[cod]
+**/node_modules/
+**/.env
+**/.env.*
+!**/.env.example
+backend/tests/
+backend/scripts/
+frontend/
+**/*.pdf
+**/*.docx

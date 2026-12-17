@@ -1,0 +1,12 @@
+* text=auto
+*.pdf binary
+*.docx binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.onnx binary
+*.bin binary
+*.pt binary
+*.model binary

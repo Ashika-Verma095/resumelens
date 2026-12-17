@@ -4,8 +4,8 @@ from io import BytesIO
 import re
 import unicodedata
 import math
+import zipfile
 from functools import lru_cache
-import logging
 from typing import Any
 import pdfplumber
 from docx import Document
@@ -16,9 +16,6 @@ from docx.text.paragraph import Paragraph
 from pdfplumber.page import Page
 
 from app.config import settings
-
-logger = logging.getLogger(__name__)
-
 
 # Restrict split candidates to page interior so margins cannot look like columns.
 COLUMN_SEARCH_MIN_RATIO = 0.15
@@ -78,7 +75,7 @@ def extract_text_with_source(file_bytes: bytes, filename: str) -> tuple[str, str
     source = "text_layer" if file_type == "pdf" else "docx"
     try:
         raw_text = _extract_pdf(file_bytes) if file_type == "pdf" else _extract_docx(file_bytes)
-    except CorruptFileError:
+    except (CorruptFileError, FileTooLargeError):
         raise
     except Exception as error:
         raise CorruptFileError("The uploaded file is corrupt or unreadable.") from error
@@ -94,8 +91,7 @@ def extract_text_with_source(file_bytes: bytes, filename: str) -> tuple[str, str
                     "'backend\\.venv\\Scripts\\python.exe -m pip install -r backend\\requirements-ocr.txt' "
                     "or set ENABLE_OCR=false."
                 ) from error
-            except Exception as error:
-                logger.exception("Optional PDF OCR failed", exc_info=error)
+            except Exception:
                 raise EmptyTextError(
                     "OCR could not read this scanned PDF. Verify the optional OCR installation, "
                     "then retry or set ENABLE_OCR=false."
@@ -130,6 +126,10 @@ def _detect_file_type(file_bytes: bytes, filename: str) -> str:
 def _extract_pdf(file_bytes: bytes) -> str:
     """Extract text page by page from a PDF held in memory."""
     with pdfplumber.open(BytesIO(file_bytes)) as pdf:
+        if len(pdf.pages) > settings.max_pdf_pages:
+            raise FileTooLargeError(
+                f"PDF exceeds the maximum of {settings.max_pdf_pages} pages."
+            )
         return "\n".join(_extract_page_text(page) for page in pdf.pages)
 
 
@@ -449,7 +449,19 @@ def _extract_page_text(page: Page) -> str:
 
 def _extract_docx(file_bytes: bytes) -> str:
     """Extract paragraphs and table cells in their document order."""
+    with zipfile.ZipFile(BytesIO(file_bytes)) as archive:
+        uncompressed_size = sum(item.file_size for item in archive.infolist())
+    if uncompressed_size > settings.max_docx_uncompressed_bytes:
+        raise FileTooLargeError(
+            "DOCX expands beyond the configured uncompressed size limit."
+        )
+
     document = Document(BytesIO(file_bytes))
+    paragraph_count = sum(1 for item in document.element.body.iter() if isinstance(item, CT_P))
+    if paragraph_count > settings.max_docx_paragraphs:
+        raise FileTooLargeError(
+            f"DOCX exceeds the maximum of {settings.max_docx_paragraphs} paragraphs."
+        )
     parts: list[str] = []
     body = document.element.body
     for child in body.iterchildren():

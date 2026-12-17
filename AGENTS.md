@@ -16,7 +16,7 @@ The app returns:
 
 3\. Section-level feedback (summary, skills, experience, education)
 
-4\. 5-8 specific, actionable improvement suggestions
+4\. 0-8 specific, actionable improvement suggestions, sorted by priority; do not add generic filler to reach a minimum
 
 \\
 
@@ -188,7 +188,7 @@ Errors: 400 (bad file type / empty text / JD too short), 413 (file too large), 4
 
 Additive response fields include `candidate_profile`, `experience_months_estimate`, `languages_found`, `structure_breakdown`, `other_terms`, and `warnings`. The candidate profile includes `email_confidence` (`high`, `low`, or null when no email is found). `structure_breakdown.word_count` reports the extracted resume word count. During scoring work, `score_breakdown.keyword_match` may be null when no catalog-recognized JD skills are detected; the overall score then renormalizes the remaining component weights.
 
-The response also includes the required candidate profile fields (`name`, `designation`, `email`, `phone`, `address`, and `links`) and returns an integer `structure_quality` component. `structure_breakdown` lists each point contribution and the `word_count` used by the length rule. `other_terms` contains up to 15 unmatched noun-phrase candidates and does not affect scoring. `warnings` contains generic messages only, without resume text or personal information. `email_confidence` reports `high` or `low` without rewriting the extracted email. Suggestions use the `Suggestion` schema described below.
+The response also includes the required candidate profile fields (`name`, `designation`, `email`, `phone`, `address`, and `links`) and returns an integer `structure_quality` component. `structure_breakdown` lists each point contribution and the `word_count` used by the length rule. `other_terms` contains up to 15 unmatched noun-phrase candidates and does not affect scoring. `warnings` contains generic messages only, without resume text or personal information. `email_confidence` reports `high` or `low` without rewriting the extracted email. Suggestions use the `Suggestion` schema described below and may contain zero through eight items.
 
 \\
 
@@ -220,9 +220,9 @@ Scoring functions must be pure and unit-tested.
 
 4\. Validate model output against the strict `Suggestion` schema, strip Markdown/URLs, and discard invalid suggestions. On any provider or validation failure, return rule-based suggestions only.
 
-5\. Keep LLM calls single-attempt and bounded by `LLM_TIMEOUT_SECONDS` (default 10). Do not log request contents or secrets. The API must work without a Gemini key.
+5\. Retry transient Gemini HTTP/network failures for at most three attempts with exponential backoff, respecting a capped `Retry-After` within the total `LLM_TIMEOUT_SECONDS` budget (default 10). Do not retry permanent HTTP failures. Do not log request contents or secrets. The API must work without a Gemini key.
 
-6\. Each suggestion has `priority` (`high`, `medium`, `low`), `category` (`keywords`, `sections`, `structure`, `experience`, `formatting`, `content`), `text` (max 300 characters), and `source` (`rule`, `llm`). Target 5-8 suggestions, with no more than 8; when the available analysis facts support fewer, do not invent missing information.
+6\. Each suggestion has `priority` (`high`, `medium`, `low`), `category` (`keywords`, `sections`, `structure`, `experience`, `formatting`, `content`), `text` (max 300 characters), and `source` (`rule`, `llm`). Return 0 to 8 suggestions, sorted by priority; when the available analysis facts support fewer, do not add generic filler or invent missing information.
 
 \\
 
@@ -286,3 +286,7 @@ The optional OCR fallback uses RapidOCR (`rapidocr-onnxruntime`) only for image-
 
 The parser-related services also include `profile.py` for candidate contact fields and `dates.py` for section-attributed date ranges. `sections.py` includes spoken `languages` separately from technical skills. Keep test resumes synthetic and generated in code.
 
+
+## Implemented frontend architecture
+
+The single-page React 18/Vite app lives under `frontend/src`. `pages/Home.jsx` composes the accessible resume upload form, score gauge and breakdown bars, keyword groups, suggestions, warnings, detected profile, and native scoring explanation. `api.js` owns backend requests, cancellation, timeout, and mock mode; `mocks/sampleResponse.json` mirrors the schema-validated synthetic sample in `docs/sample_analyze_response.json`. Tailwind is integrated through the official Vite plugin. Vitest and Testing Library cover form validation, API behavior, and result rendering.

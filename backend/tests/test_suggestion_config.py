@@ -16,6 +16,12 @@ def test_llm_defaults_allow_app_without_api_key(monkeypatch) -> None:
     assert settings.llm_timeout_seconds == 10
 
 
+def test_default_cors_origins_include_both_local_vite_hosts(monkeypatch) -> None:
+    monkeypatch.delenv("ALLOWED_ORIGINS", raising=False)
+    settings = load_settings()
+    assert settings.allowed_origins == ("http://localhost:5173", "http://127.0.0.1:5173")
+
+
 def test_llm_configuration_is_environment_controlled(monkeypatch) -> None:
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     monkeypatch.setenv("GEMINI_MODEL", "custom-model")
