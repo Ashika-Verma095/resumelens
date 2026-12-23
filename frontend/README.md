@@ -42,6 +42,12 @@ Set `VITE_USE_MOCK=true` to load the checked-in synthetic API sample after a sho
 
 Vite reads these values at development-server startup and during build.
 
+## Pages and themes
+
+The app is a client-side single-page application with routes `/`, `/analyze`, `/how-it-works`, `/features`, and `/about`. Vercel's `vercel.json` rewrite sends direct route visits to the app entry point. The shared header and footer appear on every route, with browser history handled by React Router.
+
+The theme control switches between a warm ivory and forest-green light theme and the existing navy and cyan dark theme. With no saved choice, the system preference is used. An explicit choice is saved in `localStorage` so it persists across refreshes.
+
 ## Tests and production build
 
 ```powershell
