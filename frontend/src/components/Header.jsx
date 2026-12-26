@@ -8,6 +8,8 @@ const NAV_ITEMS = [
   ['/analyze', 'Analyze Resume'],
   ['/how-it-works', 'How It Works'],
   ['/features', 'Features'],
+  ['/organization', 'Organisation'],
+  ['/builder', 'Resume Builder'],
   ['/about', 'About'],
 ]
 

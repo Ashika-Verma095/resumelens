@@ -345,6 +345,19 @@ def test_gemini_retries_503_then_succeeds(monkeypatch) -> None:
     assert calls[0][1]["json"] == calls[1][1]["json"]
 
 
+def test_generic_gemini_json_call_makes_one_http_attempt(monkeypatch) -> None:
+    calls = []
+
+    def fake_post(url, **kwargs):
+        calls.append((url, kwargs))
+        return _gemini_http_response(503)
+
+    monkeypatch.setattr(suggestions.httpx, "post", fake_post)
+    with pytest.raises(GeminiRequestError):
+        GeminiClient("key", "model", 10).generate_json("synthetic prompt", {"type": "object"})
+    assert len(calls) == 1
+
+
 @pytest.mark.parametrize("status_code", [500, 502, 504])
 def test_gemini_retries_each_other_transient_server_status(monkeypatch, status_code: int) -> None:
     responses = [_gemini_http_response(status_code), _gemini_http_response(200)]

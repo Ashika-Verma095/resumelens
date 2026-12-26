@@ -13,7 +13,7 @@ describe('site navigation', () => {
   it('links to each dedicated page and indicates the active route', () => {
     renderHeader()
     const nav = screen.getByRole('navigation', { name: 'Main navigation' })
-    for (const [label, target] of [['Dashboard', '/'], ['Analyze Resume', '/analyze'], ['How It Works', '/how-it-works'], ['Features', '/features'], ['About', '/about']]) {
+    for (const [label, target] of [['Dashboard', '/'], ['Analyze Resume', '/analyze'], ['How It Works', '/how-it-works'], ['Features', '/features'], ['Organisation', '/organization'], ['About', '/about']]) {
       expect(nav.querySelector(`a[href="${target}"]`)).toHaveTextContent(label)
     }
     expect(nav.querySelector('a[href="/"]')).toHaveAttribute('aria-current', 'page')

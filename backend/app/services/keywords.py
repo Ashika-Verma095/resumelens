@@ -89,6 +89,15 @@ def extract_skills(text: str) -> list[str]:
     return found
 
 
+def get_skill_category(skill: str) -> str | None:
+    """Return the curated category for a canonical skill or one of its aliases."""
+    canonical = _load_alias_lookup().get(skill.casefold().strip())
+    if canonical is None:
+        return None
+    category = _load_skill_data()[canonical].get("category")
+    return category if isinstance(category, str) else None
+
+
 def extract_skills_from_section(section_text: str) -> list[dict[str, str | None]]:
     """Split a skills section into raw entries and known canonical names.
 

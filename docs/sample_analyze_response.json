@@ -60,5 +60,10 @@
     "reasonable_length": 10,
     "name": 10,
     "word_count": 541
+  },
+  "skill_evidence": {
+    "python": ["skills", "experience"],
+    "fastapi": ["skills", "experience"],
+    "sql": ["skills", "experience"]
   }
 }

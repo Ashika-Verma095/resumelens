@@ -8,6 +8,8 @@ import AnalyzePage from './pages/AnalyzePage.jsx'
 import FeaturesPage from './pages/FeaturesPage.jsx'
 import Home from './pages/Home.jsx'
 import HowItWorksPage from './pages/HowItWorksPage.jsx'
+import OrganizationPage from './pages/OrganizationPage.jsx'
+import BuilderPage from './pages/BuilderPage.jsx'
 
 function ScrollToTop() {
   const { pathname } = useLocation()
@@ -62,6 +64,8 @@ export default function App() {
       <Route path="/how-it-works" element={<HowItWorksPage />} />
       <Route path="/features" element={<FeaturesPage />} />
       <Route path="/about" element={<AboutPage />} />
+      <Route path="/organization" element={<OrganizationPage />} />
+      <Route path="/builder" element={<BuilderPage />} />
       <Route path="*" element={<NotFound />} />
     </Routes>
     <Footer />

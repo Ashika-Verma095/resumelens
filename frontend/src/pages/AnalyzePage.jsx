@@ -3,6 +3,7 @@ import UploadForm from '../components/UploadForm.jsx'
 import ErrorBanner from '../components/ErrorBanner.jsx'
 import LoadingState from '../components/LoadingState.jsx'
 import Icon from '../components/icons.jsx'
+import CareerPanel from '../components/CareerPanel.jsx'
 import { AnalysisDashboard } from './Home.jsx'
 
 const EXPECTATIONS = [
@@ -37,6 +38,6 @@ export default function AnalyzePage({ result, error, loading, onSubmit, onCancel
         </div>
       </div>
     </section>
-    {result && <AnalysisDashboard result={result} onReset={onReset} />}
+    {result && <><AnalysisDashboard result={result} onReset={onReset} /><CareerPanel analysisResponse={result} /></>}
   </main>
 }

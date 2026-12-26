@@ -8,6 +8,7 @@ from app.config import load_settings
 def test_hardening_configuration_defaults(monkeypatch) -> None:
     for name in (
         "RATE_LIMIT_PER_MINUTE", "RATE_LIMIT_PER_DAY", "TRUSTED_PROXY_COUNT",
+        "ORG_RATE_LIMIT_PER_MINUTE", "ORG_RATE_LIMIT_PER_DAY",
         "MAX_CONCURRENT_ANALYSES", "ANALYZE_TIMEOUT_SECONDS", "MAX_PDF_PAGES",
         "MAX_DOCX_UNCOMPRESSED_MB", "MAX_DOCX_PARAGRAPHS", "ENABLE_DOCS",
     ):
@@ -15,6 +16,8 @@ def test_hardening_configuration_defaults(monkeypatch) -> None:
     settings = load_settings()
     assert settings.rate_limit_per_minute == 10
     assert settings.rate_limit_per_day == 100
+    assert settings.org_rate_limit_per_minute == 60
+    assert settings.org_rate_limit_per_day == 500
     assert settings.trusted_proxy_count == 0
     assert settings.max_concurrent_analyses == 2
     assert settings.analyze_timeout_seconds == 60
@@ -28,6 +31,8 @@ def test_hardening_configuration_defaults(monkeypatch) -> None:
     [
         ("RATE_LIMIT_PER_MINUTE", "0"),
         ("RATE_LIMIT_PER_DAY", "not-a-number"),
+        ("ORG_RATE_LIMIT_PER_MINUTE", "0"),
+        ("ORG_RATE_LIMIT_PER_DAY", "not-a-number"),
         ("MAX_CONCURRENT_ANALYSES", "999"),
         ("ANALYZE_TIMEOUT_SECONDS", "nan"),
         ("MAX_PDF_PAGES", "0"),

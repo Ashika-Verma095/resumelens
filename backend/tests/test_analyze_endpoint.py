@@ -84,6 +84,7 @@ def test_analyze_docx_response_matches_schema_and_exposes_additive_fields() -> N
         "overall_score", "score_breakdown", "matched_keywords", "missing_keywords",
         "other_terms", "sections_found", "sections_missing", "warnings", "suggestions",
         "candidate_profile", "experience_months_estimate", "languages_found", "structure_breakdown",
+        "skill_evidence",
     }
     assert set(payload["matched_keywords"] + payload["missing_keywords"]) <= {
         "python", "fastapi", "sql", "rest api", "docker", "aws", "javascript",
@@ -91,6 +92,7 @@ def test_analyze_docx_response_matches_schema_and_exposes_additive_fields() -> N
     }
     assert "word_count" in payload["structure_breakdown"]
     assert payload["structure_breakdown"]["word_count"] > 0
+    assert payload["skill_evidence"]["python"] == ["summary", "skills", "experience", "projects"]
 
 
 def test_analyze_accepts_pdf() -> None:

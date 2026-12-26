@@ -5,6 +5,7 @@ const FOOTER_LINKS = [
   ['/analyze', 'Analyze Resume'],
   ['/how-it-works', 'How It Works'],
   ['/features', 'Features'],
+  ['/organization', 'Organisation'],
   ['/about', 'About'],
 ]
 
