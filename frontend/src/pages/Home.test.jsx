@@ -1,11 +1,12 @@
 import { render, screen, within } from '@testing-library/react'
+import { MemoryRouter } from 'react-router-dom'
 import { describe, expect, it } from 'vitest'
 import Home from './Home.jsx'
 import sample from '../mocks/sampleResponse.json'
 
 describe('analysis results', () => {
   it('renders score, all score bars, keyword groups, suggestions, profile, and warnings', () => {
-    render(<Home result={sample} error="" loading={false} onSubmit={() => {}} onCancel={() => {}} onReset={() => {}} />)
+    render(<MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}><Home result={sample} /></MemoryRouter>)
     expect(screen.getByText(`${sample.overall_score}`)).toBeInTheDocument()
     expect(screen.getByRole('progressbar', { name: 'Keyword match' })).toHaveAttribute('aria-valuenow', String(sample.score_breakdown.keyword_match))
     expect(screen.getByRole('progressbar', { name: 'Semantic similarity' })).toBeInTheDocument()
@@ -36,7 +37,7 @@ describe('analysis results', () => {
     edge.languages_found = []
     edge.sections_found = []
     edge.sections_missing = []
-    render(<Home result={edge} error="" loading={false} onSubmit={() => {}} onCancel={() => {}} onReset={() => {}} />)
+    render(<MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}><Home result={edge} /></MemoryRouter>)
     expect(screen.getByText('Keyword match: N/A: no recognizable skills found in the job description')).toBeInTheDocument()
     expect(screen.queryByRole('progressbar', { name: 'Keyword match' })).not.toBeInTheDocument()
     expect(screen.getAllByText('None detected').length).toBeGreaterThan(0)

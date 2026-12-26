@@ -3,8 +3,18 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#f7f8fc" />
-    <title>ResumeLens — Resume match analysis</title>
+    <meta name="theme-color" content="#F5F3EE" />
+    <meta name="description" content="Understand how your resume fits a role with clear skill, structure, and relevance signals." />
+    <title>ResumeLens — Career fit, clearly seen</title>
+    <script>
+      try {
+        const savedTheme = localStorage.getItem('resumelens-theme');
+        const systemTheme = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+        document.documentElement.dataset.theme = savedTheme === 'dark' || savedTheme === 'light' ? savedTheme : systemTheme;
+      } catch {
+        document.documentElement.dataset.theme = 'light';
+      }
+    </script>
   </head>
   <body>
     <div id="root"></div>

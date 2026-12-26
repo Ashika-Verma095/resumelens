@@ -11,6 +11,7 @@ from app.services.embeddings import Embedder
 # Related MiniLM pairs commonly score between 0.20 and 0.70; map that range to 0..100.
 SIM_FLOOR = 0.20
 SIM_CEIL = 0.70
+SCORE_WEIGHTS = {"keyword_match": 0.4, "semantic_similarity": 0.4, "structure_quality": 0.2}
 
 
 def keyword_match_score(jd_skills: list[str], resume_skills: list[str]) -> int | None:
@@ -82,7 +83,7 @@ def calculate_overall_score(
         "semantic_similarity": semantic,
         "structure_quality": structure,
     }
-    weights = {"keyword_match": 0.4, "semantic_similarity": 0.4, "structure_quality": 0.2}
+    weights = SCORE_WEIGHTS
     available_weight = sum(weights[key] for key, value in values.items() if value is not None)
     if not available_weight:
         raise ValueError("At least one score component is required.")

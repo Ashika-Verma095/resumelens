@@ -2,7 +2,9 @@
 
 from dataclasses import dataclass
 import os
+from dotenv import load_dotenv
 
+load_dotenv()
 
 def _bounded_int(name: str, default: int, minimum: int, maximum: int) -> int:
     """Load an integer setting and reject invalid or unreasonable values."""
@@ -53,6 +55,8 @@ class Settings:
     llm_timeout_seconds: float
     rate_limit_per_minute: int
     rate_limit_per_day: int
+    org_rate_limit_per_minute: int
+    org_rate_limit_per_day: int
     trusted_proxy_count: int
     max_concurrent_analyses: int
     analyze_timeout_seconds: float
@@ -85,6 +89,10 @@ def load_settings() -> Settings:
     rate_day = _bounded_int("RATE_LIMIT_PER_DAY", 100, 1, 100_000)
     if rate_day < rate_minute:
         raise ValueError("RATE_LIMIT_PER_DAY must be greater than or equal to RATE_LIMIT_PER_MINUTE.")
+    org_rate_minute = _bounded_int("ORG_RATE_LIMIT_PER_MINUTE", 60, 1, 10_000)
+    org_rate_day = _bounded_int("ORG_RATE_LIMIT_PER_DAY", 500, 1, 100_000)
+    if org_rate_day < org_rate_minute:
+        raise ValueError("ORG_RATE_LIMIT_PER_DAY must be greater than or equal to ORG_RATE_LIMIT_PER_MINUTE.")
 
     return Settings(
         max_file_size_mb=_bounded_int("MAX_FILE_SIZE_MB", 5, 1, 50),
@@ -98,6 +106,8 @@ def load_settings() -> Settings:
         llm_timeout_seconds=_bounded_float("LLM_TIMEOUT_SECONDS", 10.0, 0.1, 30.0),
         rate_limit_per_minute=rate_minute,
         rate_limit_per_day=rate_day,
+        org_rate_limit_per_minute=org_rate_minute,
+        org_rate_limit_per_day=org_rate_day,
         trusted_proxy_count=_bounded_int("TRUSTED_PROXY_COUNT", 0, 0, 10),
         max_concurrent_analyses=_bounded_int("MAX_CONCURRENT_ANALYSES", 2, 1, 32),
         analyze_timeout_seconds=_bounded_float("ANALYZE_TIMEOUT_SECONDS", 60.0, 1.0, 600.0),

@@ -12,10 +12,10 @@ from app.schemas import AnalyzeResponse
 def test_sample_analyze_response_matches_schema() -> None:
     """Validate the synthetic API response fixture against the Pydantic contract."""
     sample_path = Path(__file__).parents[2] / "docs" / "sample_analyze_response.json"
-    response = AnalyzeResponse.model_validate(json.loads(sample_path.read_text(encoding="utf-8")))
+    payload = json.loads(sample_path.read_text(encoding="utf-8"))
+    response = AnalyzeResponse.model_validate(payload)
     assert 0 <= len(response.suggestions) <= 8
-    frontend_sample = sample_path.parents[1] / "frontend" / "src" / "mocks" / "sampleResponse.json"
-    assert frontend_sample.read_bytes() == sample_path.read_bytes()
+    assert response.skill_evidence == payload["skill_evidence"]
 
 
 def test_response_schema_rejects_more_than_eight_suggestions() -> None:

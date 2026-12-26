@@ -108,7 +108,7 @@ class GeminiClient:
         self._timeout_seconds = min(MAX_GEMINI_TOTAL_TIMEOUT_SECONDS, max(0.1, safe_timeout))
 
     def generate_suggestions(self, payload: Mapping[str, Any]) -> list[Suggestion]:
-        """Call the stateless endpoint with retries bounded by the configured timeout."""
+        """Call Gemini and retain the existing strict suggestion validation path."""
         prompt = SUGGESTION_PROMPT_TEMPLATE.format(
             job_terms_json=_safe_json(
                 {key: payload.get(key, []) for key in ("matched_keywords", "missing_keywords")},
@@ -118,6 +118,17 @@ class GeminiClient:
             ),
             resume_sections_json=_safe_json(payload.get("resume_sections", {})),
         )
+        data = self._generate_json(prompt, _suggestion_json_schema(), MAX_GEMINI_ATTEMPTS)
+        return validate_llm_suggestions(json.dumps(data), payload.get("missing_keywords", []))
+
+    def generate_json(self, prompt: str, schema: dict[str, Any]) -> dict[str, Any]:
+        """Request one schema-constrained JSON object with exactly one HTTP attempt."""
+        return self._generate_json(prompt, schema, 1)
+
+    def _generate_json(
+        self, prompt: str, schema: dict[str, Any], max_attempts: int,
+    ) -> dict[str, Any]:
+        """Use the shared bounded Gemini transport with a caller-selected attempt cap."""
         endpoint = "https://generativelanguage.googleapis.com/v1beta/interactions"
         request_payload = {
             "model": self._model,
@@ -127,7 +138,7 @@ class GeminiClient:
             "response_format": {
                 "type": "text",
                 "mime_type": "application/json",
-                "schema": _suggestion_json_schema(),
+                "schema": schema,
             },
         }
         headers = {"x-goog-api-key": self._api_key}
@@ -136,7 +147,7 @@ class GeminiClient:
         last_code = "TIME_BUDGET_EXHAUSTED"
         attempts = 0
 
-        for attempt in range(1, MAX_GEMINI_ATTEMPTS + 1):
+        for attempt in range(1, max_attempts + 1):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
@@ -151,7 +162,7 @@ class GeminiClient:
             except _RETRYABLE_NETWORK_ERRORS as error:
                 last_status = None
                 last_code = type(error).__name__
-                if attempt == MAX_GEMINI_ATTEMPTS:
+                if attempt == max_attempts:
                     break
                 self._wait_before_retry(attempt, deadline)
                 continue
@@ -161,7 +172,7 @@ class GeminiClient:
                 last_code = _safe_provider_code(response)
                 if response.status_code not in RETRYABLE_STATUS_CODES:
                     raise GeminiRequestError(attempt, response.status_code, last_code)
-                if attempt == MAX_GEMINI_ATTEMPTS:
+                if attempt == max_attempts:
                     break
                 retry_after = response.headers.get("Retry-After")
                 self._wait_before_retry(attempt, deadline, retry_after)
@@ -177,7 +188,10 @@ class GeminiClient:
                 for part in step.get("content", [])
                 if part.get("type") == "text"
             )
-            return validate_llm_suggestions(text, payload.get("missing_keywords", []))
+            parsed = json.loads(text)
+            if not isinstance(parsed, dict):
+                raise ValueError("Gemini did not return a JSON object.")
+            return parsed
 
         raise GeminiRequestError(attempts, last_status, last_code)
 
